@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Environment secrets (API keys for SwanLab / W&B / HF / ModelScope)
+.env
+.env.local
+
+# Heavy data, models, checkpoints, raw logs (sync via scripts/sync_artifacts.py)
+data/*
+!data/.gitkeep
+checkpoints/*
+!checkpoints/.gitkeep
+models/
+runs/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.log
+wandb/
+swanlog/

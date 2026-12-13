@@ -1,0 +1,36 @@
+# 模拟器与数据生成初始配置（同学 1 校准用）
+data_version: "data-v1-prelim"
+seed: 17
+
+splits:
+  pilot_families: 100
+  train_families: 240
+  val_families: 40
+  test_families: 120
+
+grid:
+  width: 7
+  height: 7
+  steps_to_extract: [1, 2, 3]
+
+objects:
+  heavy_box: "A"
+  light_box: "B"
+  weight_a: 3.0
+  weight_b: 1.0
+
+planner:
+  beta: 2.5                 # Softmax 逆温度（校准重点）
+  move_cost: 0.25
+  bare_lift_cost_low: 4.0   # 低能力徒手搬重箱代价
+  bare_lift_cost_high: 0.6  # 高能力徒手搬重箱代价
+  cart_lift_cost: 0.4       # 使用推车搬重箱代价
+  preferred_reward: 3.0
+  other_reward: 1.5
+
+random_condition_probs:
+  none: 0.75
+  start: 0.125
+  delayed: 0.125
+
+matched_pool_multiplier: 6

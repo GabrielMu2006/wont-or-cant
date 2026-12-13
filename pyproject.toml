@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wont-or-cant"
+version = "0.1.0"
+description = "Won't or Can't? Learning to Separate Goals from Capabilities with Executable Interventions"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+# 本地开发机（纯 CPU：模拟器、后验、控制器、统计、画图）
+cpu = [
+    "numpy>=2.0",
+    "pandas>=2.2",
+    "scipy>=1.13",
+    "matplotlib>=3.9",
+    "tqdm>=4.66",
+    "huggingface-hub>=0.25",
+]
+# 云端 GPU 租卡机（RTX 4090 / A100：Qwen3-4B BF16 LoRA 训练与推理）
+gpu = [
+    "wont-or-cant[cpu]",
+    "torch>=2.5",
+    "transformers>=4.51",
+    "peft>=0.14",
+    "accelerate>=1.0",
+    "datasets>=3.0",
+    "safetensors>=0.4",
+    "swanlab>=0.4",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

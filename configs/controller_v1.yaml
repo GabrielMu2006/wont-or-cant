@@ -1,0 +1,19 @@
+# Q3 闭环代价敏感控制器配置（同学 2 调优与敏感度分析用）
+data_version: "data-v1-prelim"
+
+costs:
+  wait: 0.0
+  ask: 0.04
+  offer_cart: 0.10
+  help_object: 0.18
+  wrong_object_penalty: 0.25
+
+ask_policy:
+  max_questions: 1
+  answer_accuracy: 0.90     # 回答以 90% 概率反映真实首选箱
+
+baselines:
+  - "always_offer"
+  - "ask_first"
+  - "goal_only"
+  - "oracle_ref"
