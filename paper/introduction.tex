@@ -1,0 +1,21 @@
+\section{Introduction}
+\label{sec:woc-introduction}
+
+An agent takes two steps toward a light box, moving away from a heavy one. Which box should a helper bring over? Perhaps the agent wants the light box. Or perhaps it prefers the heavy box but is settling for the one it can lift easily. A helper could predict the agent's next move correctly and still bring the wrong box.
+
+This ambiguity arises because an action reflects both the value of an outcome and the effort required to obtain it \citep{wocBaker2009,wocJara2015}. A change in effort can make the two explanations easier to distinguish. Suppose a helper places a cart within reach. An agent deterred by the cost of lifting now has a reason to change course. An agent that preferred the light box all along has less reason to do so. Even a decision to keep walking toward the light box can therefore be informative.
+
+Embodied assistants can use estimates of a partner's goals and capabilities to decide where to help \citep{wocCao2024,wocDu2024}. Yet two helpers may offer the same cart, one convinced that the agent prefers the heavy box and the other still unsure. Success alone cannot tell us whose confidence was justified. We ask whether training on interventions can teach a language model both when to remain uncertain and how far to revise its beliefs as evidence arrives.
+
+We build a gridworld in which a language model reads a room description and a short record of visible actions. It assigns probabilities to four combinations of preferred box and unaided lifting strength. Low strength makes lifting the heavy box costly. A cart reduces that cost without changing either hidden attribute. We run the same scene with a cart available from the start, delivered after two actions, or absent throughout. The last two conditions share their first two actions exactly.
+
+The simulator records the true state, but an observer may have good reason to entertain several possibilities. To quantify that uncertainty, we compute the exact posterior after each action under the simulator's stochastic planner and a uniform prior. This reference lets us ask three questions.
+
+\textbf{Q1. When does a model mistake a constraint for a preference?}
+Consider low-strength agents that prefer the heavy box but start closer to the light one. After two actions without a cart, does the model overestimate the probability that the agent prefers the light box? Does it also underestimate the probability of low strength? We measure both deviations from the reference posterior.
+
+\textbf{Q2. What teaches a model to revise its judgment?}
+Across five fine-tuning conditions with a common token budget, we vary exposure to cart interventions and compare posterior supervision with labels for the sampled state. We score both the predicted distribution and its change from the second to the third action when a cart arrives between them.
+
+\textbf{Q3. When does better inference improve assistance?}
+A fixed controller uses each model's predictions to wait, ask a question, offer a cart, or lift a box. We award one point when the agent obtains its preferred box, then subtract assistance costs and a penalty for lifting the wrong box.
