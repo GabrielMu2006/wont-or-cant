@@ -20,21 +20,20 @@
 
 ---
 
-## 2. 极简认领规则（直接提 GitHub Issue，不改 README）
+## 2. 极简认领、热更新与共享 4090 规则（直接提 Issue，不改 README）
 
-**严禁通过改 README 划勾来认领**（多人改 README 会疯狂冲突）。统一用 **GitHub Issues** 当实时占坑看板：
+**严禁通过改 README 划勾来认领**。统一用 **GitHub Issues** 当实时看板与热更新公告板：
 
-1. **开工前先拉最新公告与占坑状态（零配置，无需装 `gh`）**：
-   运行 `python scripts/check_board.py`（或直接打开仓库 **Issues** 页面看置顶公告 `[READ FIRST / ALL AGENTS]` 和当前 Open Issues），确认最新热更新、DDL 与哪些赛道已被占；若提示落后主干，先 `git fetch origin && git merge origin/main`。
-2. **直接提 Issue 认领**：新建一个 Issue，标题格式：
-   ```text
-   [Claim] Track <1~5> - <你要探索的具体方向>
-   ```
-   例如：`[Claim] Track 3 - LoRA target_modules + lr sweep on val`
-   正文写 3 行即可：**认领人、预计改动的文件、想验证什么改进假设**。
+1. **开工前 & 提 PR 前必跑（零配置，无需 `gh`）**：
+   运行 `python scripts/check_board.py`，1 秒实时拉取：置顶公告（最新 DDL / 热更新）、全部 Open `[Claim]` Issues、Open PR 最新 Review 审稿意见、以及本地是否落后于 `origin/main`。若提示落后，先 `git fetch origin && git merge origin/main`。
+2. **自由多探索 & 完成后跨赛道认领**：
+   新建 Issue 认领，标题格式 `[Claim] Track <1~5> - <你要探索的具体方向>`。鼓励多次尝试不同思路；完成当前任务后可自由认领其他空闲 Track 或下一轮优化（避开已有 Open `[Claim]` 即可）。
 3. **有效才提 PR，无效关 Issue 留记录**：
-   - 探索结束后在 **`val`（40 族）** 上有明确提升且 `pytest -v` 全部通过 → 开分支提 PR，正文写 `Closes #<Issue号>` 并贴出改动前后的 `val` 对比数字，由合并把关人审查合入 `main`。
-   - 如果实测**没有提升** → 不要提 PR，直接关闭该 Issue 并留一句原因（如“实测 lr=3e-4 过拟合，D 上升 0.04”），帮队友避坑。
+   - 在 **`val`（40 族）** 上有明确提升且 `pytest -v` 通过 → 开分支提 PR（写 `Closes #<Issue号>` 和 `val` 对比表），提完继续通过 `check_board.py` 留意审稿意见。
+   - 实测无提升 → 不提 PR，直接关 Issue 留一句原因帮队友避坑。
+4. **共享 4090 调优与关键 DDL**：
+   - **代码改进 PR 截止：`12-14 18:00`** → **`12-14 19:00` 正式集中跑实验** → **`12-15 23:59` 提交报告**（详见置顶 **Issue #4**）。
+   - 代码调优阶段允许使用团队共享 4090（通过 `scripts/gpu_ctl.py` 开关机，密钥与登录方式见团队群私发补充文件，**严禁提交 `.env` 到公开仓库**），严格遵守**先来后到、占用就等、绝不打断**原则。
 
 > **AI 智能体协作说明**：所有队友的 AI 启动前请先读 [`AGENTS.md`](./AGENTS.md) 和 [`SPEC.md`](./SPEC.md)。
 

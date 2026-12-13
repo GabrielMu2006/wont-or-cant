@@ -28,6 +28,34 @@ def _git(*args: str) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
+def _latest_pr_feedback(pr_number: int) -> str:
+    """Fetch the most recent review or issue comment summary on a PR."""
+    latest_ts = ""
+    latest_summary = "(暂无 Review 评论)"
+    try:
+        reviews = _get_json(f"{API_BASE}/pulls/{pr_number}/reviews?per_page=10")
+        for r in reviews:
+            ts = str(r.get("submitted_at", ""))
+            state = str(r.get("state", ""))
+            body = " ".join(str(r.get("body", "")).split())[:120]
+            if ts >= latest_ts and (state or body):
+                latest_ts = ts
+                latest_summary = f"[{state}] {r['user']['login']}: {body or '(no body)'}"
+    except Exception:
+        pass
+    try:
+        comments = _get_json(f"{API_BASE}/issues/{pr_number}/comments?per_page=10")
+        for c in comments:
+            ts = str(c.get("created_at", ""))
+            body = " ".join(str(c.get("body", "")).split())[:120]
+            if ts >= latest_ts and body:
+                latest_ts = ts
+                latest_summary = f"[COMMENT] {c['user']['login']}: {body}"
+    except Exception:
+        pass
+    return latest_summary
+
+
 def main() -> int:
     try:
         issues = _get_json(f"{API_BASE}/issues?state=open&per_page=50")
@@ -88,6 +116,7 @@ def main() -> int:
         print("  (none)")
     for p in prs:
         print(f"  PR #{p['number']} ({p['user']['login']}): {p['title']}")
+        print(f"     Latest feedback: {_latest_pr_feedback(int(p['number']))}")
 
     return 0
 
