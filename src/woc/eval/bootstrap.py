@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import random
-from typing import Mapping
+from collections.abc import Mapping
 
 
 def paired_family_bootstrap(
@@ -15,12 +16,18 @@ def paired_family_bootstrap(
     alpha: float = 0.05,
 ) -> dict[str, float | int | bool]:
     """Compute paired (left - right) difference and percentile 95% CI by resampling families with replacement."""
-    common_fids = sorted(set(left_by_family.keys()) & set(right_by_family.keys()))
+    if n_resamples <= 0 or not 0 < alpha < 1:
+        raise ValueError("Require positive n_resamples and 0 < alpha < 1.")
+    if left_by_family.keys() != right_by_family.keys():
+        raise ValueError("Paired bootstrap requires identical family_ids on both sides.")
+    common_fids = sorted(left_by_family)
     n = len(common_fids)
     if n == 0:
         raise ValueError("No overlapping family_ids for paired bootstrap.")
 
     diffs = [float(left_by_family[f]) - float(right_by_family[f]) for f in common_fids]
+    if not all(map(math.isfinite, diffs)):
+        raise ValueError("Paired differences must be finite.")
     observed_diff = sum(diffs) / n
 
     rng = random.Random(seed)
@@ -32,11 +39,11 @@ def paired_family_bootstrap(
         boot_means.append(acc / n)
 
     boot_means.sort()
-    lo_idx = max(0, int(math.floor((alpha / 2.0) * n_resamples)))
-    hi_idx = min(n_resamples - 1, int(math.ceil((1.0 - alpha / 2.0) * n_resamples)) - 1)
+    lo_idx = max(0, math.floor((alpha / 2.0) * n_resamples))
+    hi_idx = min(n_resamples - 1, math.ceil((1.0 - alpha / 2.0) * n_resamples) - 1)
     ci_low = boot_means[lo_idx]
     ci_high = boot_means[hi_idx]
-    crosses_zero = (ci_low <= 0.0 <= ci_high)
+    crosses_zero = ci_low <= 0.0 <= ci_high
 
     return {
         "n_families": n,
@@ -45,6 +52,3 @@ def paired_family_bootstrap(
         "ci95_high": ci_high,
         "crosses_zero": crosses_zero,
     }
-
-
-import math  # noqa: E402

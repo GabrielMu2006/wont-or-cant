@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from statistics import fmean
+from typing import Any
 
 from woc.schema import CANONICAL_STATES
 
@@ -52,11 +54,17 @@ def compute_family_inference_metrics(
     diag_b_excess: list[float] = []
     diag_l_shortfall: list[float] = []
 
+    ids = {str(row["sample_id"]) for row in samples}
+    if not ids or len(ids) != len(samples):
+        raise ValueError("Expected nonempty samples with unique sample_id values.")
+    if ids != preds_by_id.keys():
+        missing = sorted(ids - preds_by_id.keys())
+        extra = sorted(preds_by_id.keys() - ids)
+        raise ValueError(f"Prediction ID mismatch: missing={missing[:3]}, extra={extra[:3]}")
+
     by_key: dict[tuple[int, str, str, int], Mapping[str, Any]] = {}
     for row in samples:
         sid = str(row["sample_id"])
-        if sid not in preds_by_id:
-            continue
         p = preds_by_id[sid]
         q = row["q_ref"]
         fid = int(row["family_id"])
@@ -65,12 +73,15 @@ def compute_family_inference_metrics(
         fam_kl[fid].append(kl_divergence(q, p))
 
         key = (fid, str(row["true_state"]), str(row["cart_timing"]), int(row["step"]))
+        if key in by_key:
+            raise ValueError(f"Duplicate evaluation prefix: {key}")
         by_key[key] = row
 
         # Q1 diagnostic subset: true AL, closer to B than A, no cart yet (step 2 none branch)
         meta = row.get("meta", {})
         if (
-            meta.get("diagnostic_al_near_b")
+            row["true_state"] == "AL"
+            and meta.get("diagnostic_al_near_b")
             and row["cart_timing"] == "none"
             and int(row["step"]) == 2
         ):
@@ -103,11 +114,11 @@ def compute_family_inference_metrics(
                     {
                         "family_id": fid,
                         "true_state": st,
-                        "p2_pref_A": round(float(p2[0]) + float(p2[1]), 6),
-                        "p3_pref_A": round(float(p3[0]) + float(p3[1]), 6),
-                        "q2_pref_A": round(float(q2[0]) + float(q2[1]), 6),
-                        "q3_pref_A": round(float(q3[0]) + float(q3[1]), 6),
-                        "update_err": round(upd_err, 6),
+                        "p2_pref_A": float(p2[0]) + float(p2[1]),
+                        "p3_pref_A": float(p3[0]) + float(p3[1]),
+                        "q2_pref_A": float(q2[0]) + float(q2[1]),
+                        "q3_pref_A": float(q3[0]) + float(q3[1]),
+                        "update_err": upd_err,
                         "step2_text": r2["text"],
                         "step3_text": r3["text"],
                     }
@@ -125,15 +136,46 @@ def compute_family_inference_metrics(
         }
 
     n_fam = max(1, len(families))
-    upd_vals = [family_metrics[f]["update_err"] for f in families if not math.isnan(family_metrics[f]["update_err"])]
+    upd_vals = [
+        family_metrics[f]["update_err"]
+        for f in families
+        if not math.isnan(family_metrics[f]["update_err"])
+    ]
     overall = {
         "n_families": float(len(families)),
         "D": sum(family_metrics[f]["D"] for f in families) / n_fam,
         "brier": sum(family_metrics[f]["brier"] for f in families) / n_fam,
         "kl": sum(family_metrics[f]["kl"] for f in families) / n_fam,
-        "update_err": sum(upd_vals) / max(1, len(upd_vals)),
+        "update_err": sum(upd_vals) / len(upd_vals) if upd_vals else float("nan"),
         "diag_n": float(len(diag_b_excess)),
         "B_excess": sum(diag_b_excess) / len(diag_b_excess) if diag_b_excess else float("nan"),
-        "L_shortfall": sum(diag_l_shortfall) / len(diag_l_shortfall) if diag_l_shortfall else float("nan"),
+        "L_shortfall": sum(diag_l_shortfall) / len(diag_l_shortfall)
+        if diag_l_shortfall
+        else float("nan"),
     }
     return family_metrics, overall, updates_rows
+
+
+def summarize_updates(policy: str, updates: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """One delayed pair per family and state. Average before rounding for display."""
+    rows = []
+    for state in CANONICAL_STATES:
+        pairs = [u for u in updates if u["true_state"] == state]
+        if pairs:
+            means = {
+                key: fmean(u[key] for u in pairs)
+                for key in ("p2_pref_A", "p3_pref_A", "q2_pref_A", "q3_pref_A", "update_err")
+            }
+            rows.append({"policy": policy, "true_state": state, "n_families": len(pairs), **means})
+    return rows
+
+
+def failure_reason(episode: Mapping[str, Any]) -> str:
+    """Classify observable outcomes, without inferring an unobserved intent or cause."""
+    if episode["success"]:
+        return ""
+    if episode["wrong_help"]:
+        return "wrong_help"
+    if episode["picked_box"] == "TIMEOUT":
+        return "timeout"
+    return "wrong_pick_after_offer" if episode["offered_cart"] else "wrong_pick_no_offer"

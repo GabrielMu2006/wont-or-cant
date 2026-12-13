@@ -1,186 +1,468 @@
-"""Self-contained offline interactive HTML report generator (zero CDN dependencies)."""
+"""Self-contained, printable evaluation report. All input text is escaped at render time."""
 
 from __future__ import annotations
 
-import html
-import json
+import math
+from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
+from html import escape
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
+
+from woc.eval.metrics import failure_reason
+
+Row = Mapping[str, Any]
+INFERENCE = {
+    "D": "Joint D ↓",
+    "brier": "Brier ↓",
+    "kl": "KL ↓",
+    "update_err": "Update error ↓",
+    "diag_n": "Q1 cases",
+    "B_excess": "B excess",
+    "L_shortfall": "L shortfall",
+}
+CLOSED = {
+    "cl_success": "Success ↑",
+    "cl_wrong_help": "Wrong help ↓",
+    "cl_ask": "Ask",
+    "cl_cart": "Offer",
+    "cl_cost": "Cost",
+    "cl_net_utility": "Net utility ↑",
+}
+REASONS = {
+    "wrong_help": "Wrong box helped",
+    "timeout": "Timeout",
+    "wrong_pick_after_offer": "Wrong pick after offer",
+    "wrong_pick_no_offer": "Wrong pick without offer",
+}
+
+
+def _fmt(value: Any) -> str:
+    if isinstance(value, float):
+        return f"{value:.4f}" if math.isfinite(value) else "—"
+    return escape(str(value)) if value is not None else "—"
+
+
+def _table(headings: Sequence[str], body: list[list[str]]) -> str:
+    """Cells are preformatted HTML. Wrap wide tables for small screens."""
+    if not body:
+        return "<p>No observations in this run.</p>"
+    head = "".join(f'<th scope="col">{escape(label)}</th>' for label in headings)
+    rows = "".join(
+        f'<tr><th scope="row">{first}</th>' + "".join(f"<td>{c}</td>" for c in cells) + "</tr>"
+        for first, *cells in body
+    )
+    return (
+        f'<div class="scroll"><table><thead><tr>{head}</tr></thead>'
+        f"<tbody>{rows}</tbody></table></div>"
+    )
+
+
+def _summary(rows: Sequence[Row], fields: dict[str, str]) -> str:
+    body = []
+    primary = next(iter(fields))
+    for row in rows:
+        if row.get(primary) in (None, ""):
+            continue
+        cells = [_fmt(row["policy"])]
+        for key in fields:
+            value = row.get(key)
+            cell = _fmt(int(value)) if key == "diag_n" and value is not None else _fmt(value)
+            if key in ("D", "cl_net_utility"):
+                cell = f'<span class="value">{cell}</span>'
+            cells.append(cell)
+        body.append(cells)
+    return _table(["Policy", *fields.values()], body)
+
+
+def _switch(label: str, panels: dict[str, str]) -> str:
+    """All panels remain readable without JavaScript and when printed."""
+    if not panels:
+        return "<p>No matched observations in this run.</p>"
+    options = "".join(f"<option>{escape(key)}</option>" for key in panels)
+    contents = "".join(
+        f'<div class="panel"><h3>{escape(key)}</h3>{body}</div>' for key, body in panels.items()
+    )
+    return f'<div class="switch"><label>{label} <select>{options}</select></label>{contents}</div>'
+
+
+def _forest(rows: Sequence[Row]) -> str:
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[row["metric"]].append(row)
+    panels = {}
+    for metric, group in grouped.items():
+        # One common axis per metric. Include zero even if all paired estimates have one sign.
+        endpoints = [
+            r[key] for r in group for key in ("diff_left_minus_right", "ci95_low", "ci95_high")
+        ]
+        lo, hi = min(0.0, *endpoints), max(0.0, *endpoints)
+
+        def x(v: float, start=lo, span=hi - lo) -> float:
+            return 5 + 90 * (v - start) / span if span else 50
+
+        body = []
+        for row in group:
+            diff = row["diff_left_minus_right"]
+            low, high = row["ci95_low"], row["ci95_high"]
+            plot = (
+                f'<div class="forest" aria-hidden="true"><i style="left:{x(0):.3f}%"></i>'
+                f'<b style="left:{x(low):.3f}%;width:{x(high) - x(low):.3f}%"></b>'
+                f'<span style="left:{x(diff):.3f}%"></span></div>'
+            )
+            body.append(
+                [
+                    _fmt(row["comparison"]),
+                    _fmt(row["n_families"]),
+                    plot,
+                    f"{diff:+.5f}",
+                    f"[{low:+.5f}, {high:+.5f}]",
+                    "Yes" if row["crosses_zero"] else "No",
+                ]
+            )
+        name = INFERENCE.get(metric) or CLOSED.get(metric, metric)
+        panels[name] = _table(
+            ["Left − right", "Families", "Estimate & interval", "Δ", "95% CI", "Includes 0"], body
+        )
+    return _switch("Metric", panels)
+
+
+def _beliefs(rows: Sequence[Row]) -> str:
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[row["true_state"]].append(row)
+    panels = {}
+    for state, group in grouped.items():
+        body = []
+        for row in group:
+            values = [row["policy"]]
+            for step in (2, 3):
+                p, q = row[f"p{step}_pref_A"], row[f"q{step}_pref_A"]
+                values.append(
+                    f'<div class="belief" aria-hidden="true"><b style="width:{100 * p:.3f}%"></b>'
+                    f'<i style="left:{100 * q:.3f}%"></i></div> {p:.3f} / {q:.3f}'
+                )
+            delta = row["p3_pref_A"] - row["p2_pref_A"]
+            target = row["q3_pref_A"] - row["q2_pref_A"]
+            body.append(
+                [
+                    _fmt(values[0]),
+                    *values[1:],
+                    f"{delta:+.3f} / {target:+.3f}",
+                    _fmt(row["update_err"]),
+                ]
+            )
+        panels[state] = _table(["Policy", "Step 2", "Step 3", "Change", "Update error ↓"], body)
+    return _switch("True state", panels)
+
+
+def _demo(updates: Sequence[Row], focus: str) -> str:
+    # Illustrations only. Report totals above use every family and state.
+    cases = {}
+    counts = Counter()
+    for row in sorted(updates, key=lambda u: -u["update_err"]):
+        state = row["true_state"]
+        if counts[state] >= 3:
+            continue
+        counts[state] += 1
+        label = f"Family {row['family_id']} · Case {len(cases) + 1}"
+
+        def step(n: int, row=row) -> str:
+            return (
+                f"<h4>Step {n} · P(prefer A) &nbsp; {_fmt(row[f'p{n}_pref_A'])} "
+                f" / {_fmt(row[f'q{n}_pref_A'])}</h4><pre>{escape(row[f'step{n}_text'])}</pre>"
+            )
+
+        cases[label] = (
+            f"{step(2)}<details><summary>Reveal Step 3 after delivery</summary>{step(3)}"
+            f"<p>Joint update error &nbsp; {_fmt(row['update_err'])}</p></details>"
+            f"<details><summary>Reveal hidden state</summary><strong>{_fmt(state)}</strong></details>"
+        )
+    return (
+        f"<p>{escape(focus)} versus reference. Up to three largest update errors per state.</p>"
+        + _switch("Example", cases)
+    )
+
+
+def _decision(ep: Row) -> str:
+    # Track 4 records the post-answer action in final_decision, for either round.
+    actions = ep["final_decision"].split("->")
+    if ep["asked"]:
+        actions.insert(0 if ep["first_action"] == "ask" else 1, "ask")
+    return escape(" → ".join(actions))
+
+
+def _outcomes(episodes: Sequence[Row], focus: str) -> str:
+    if not episodes:
+        return "<p>No closed-loop episodes supplied.</p>"
+    direct = {(e["family_id"], e["true_state"]): e for e in episodes if e["policy"] == "direct"}
+    failures, differences = [], []
+    wins = losses = 0
+    for ep in episodes:
+        key = ep["family_id"], ep["true_state"]
+        reason = failure_reason(ep)
+        if reason:
+            failures.append(
+                [
+                    _fmt(ep["policy"]),
+                    *map(_fmt, key),
+                    REASONS[reason],
+                    _decision(ep),
+                    _fmt(ep["picked_box"]),
+                    _fmt(ep["cost"]),
+                    _fmt(ep["net_utility"]),
+                ]
+            )
+        base = direct.get(key)
+        if ep["policy"] == focus and base:
+            gain = ep["net_utility"] - base["net_utility"]
+            if abs(gain) > 1e-6:
+                wins += gain > 0
+                losses += gain < 0
+                differences.append(
+                    [
+                        *map(_fmt, key),
+                        _decision(base),
+                        _decision(ep),
+                        _fmt(base["net_utility"]),
+                        _fmt(ep["net_utility"]),
+                        f"{gain:+.4f}",
+                    ]
+                )
+
+    policies = sorted({row[0] for row in failures})
+    options = "".join(f"<option>{p}</option>" for p in policies)
+    heading = f"{len(failures):,} failures in {len(episodes):,} episodes"
+    fail_table = _table(
+        ["Policy", "Family", "State", "Outcome", "Decision", "Picked", "Cost", "Net"],
+        sorted(failures, key=lambda r: (int(r[1]), r[2], r[0])),
+    )
+    failure_view = (
+        (
+            f'<label>Policy <select id="policy"><option>All policies</option>{options}'
+            f'</select></label><div id="failures">{fail_table}</div>'
+        )
+        if failures
+        else ""
+    )
+    comparison = ""
+    if direct and focus != "direct" and any(e["policy"] == focus for e in episodes):
+        table = _table(
+            [
+                "Family",
+                "State",
+                "Direct decision",
+                f"{focus} decision",
+                "Direct net",
+                f"{focus} net",
+                "Δ net",
+            ],
+            sorted(differences, key=lambda r: float(r[-1])),
+        )
+        comparison = (
+            f"<details><summary>{escape(focus)} versus direct by net utility · "
+            f"{wins} higher, {losses} lower, {len(direct) - wins - losses} tied</summary>"
+            f"<p>All non-tied episodes, sorted by the difference in net utility.</p>{table}</details>"
+        )
+    return (
+        f"<h3>{heading}</h3><p>Outcome labels describe observed actions and pickups. "
+        f"Each policy sees the same family and hidden state.</p>{failure_view}{comparison}"
+    )
 
 
 def build_offline_html_report(
     *,
-    summary_rows: Sequence[Mapping[str, Any]],
-    paired_rows: Sequence[Mapping[str, Any]],
-    updates_rows: Sequence[Mapping[str, Any]],
-    episodes_rows: Sequence[Mapping[str, Any]],
+    summary_rows: Sequence[Row],
+    paired_rows: Sequence[Row],
+    updates_rows: Sequence[Row],
+    episodes_rows: Sequence[Row],
     out_html: Path,
-    title: str = "Won't or Can't? — Preliminary Interactive Report",
+    title: str = "Won't or Can't?",
+    state_rows: Sequence[Row] = (),
+    focus_policy: str | None = None,
+    split: str = "",
+    backend: str | None = None,
+    resamples: int | None = None,
+    seed: int | None = None,
 ) -> Path:
-    """Write a standalone offline report.html with tables, delayed-cart demos, and failure cases."""
-    # Group sample episodes by family for quick improved vs failure inspection
-    ep_by_policy_key: dict[tuple[str, int, str], Mapping[str, Any]] = {
-        (str(e["policy"]), int(e["family_id"]), str(e["true_state"])): e for e in episodes_rows
-    }
+    """Write one offline document, including inference-only and closed-loop-only runs."""
+    policies = [r["policy"] for r in summary_rows if "D" in r]
+    focus = focus_policy or next((p for p in ("IS", "multi", *policies) if p in policies), "")
+    meta = [split.upper(), (backend or "Unspecified backend").upper()]
+    if summary_rows:
+        meta.extend(
+            [f"{int(summary_rows[0]['n_families'])} families", f"{len(summary_rows)} policies"]
+        )
+    if backend == "mock":
+        meta.append("Simulated predictions")
+    sections = []
 
-    # Find up to 12 illustrative delayed-cart AL cases (where preference update is most diagnostic)
-    al_updates = [u for u in updates_rows if u.get("true_state") == "AL"][:12]
-    other_updates = [u for u in updates_rows if u.get("true_state") != "AL"][:6]
-    demo_cases = al_updates + other_updates
+    def section(anchor: str, label: str, heading: str, body: str) -> None:
+        sections.append(
+            (anchor, label, f'<section id="{anchor}"><h2>{heading}</h2>{body}</section>')
+        )
 
-    # Find concrete failure cases for IS (or multi if IS absent)
-    focus_policy = "IS" if any(str(r.get("policy")) == "IS" for r in summary_rows) else "multi"
-    failure_cases = [
-        e for e in episodes_rows if str(e.get("policy")) == focus_policy and int(e.get("success", 1)) == 0
-    ][:10]
-    improved_cases = []
-    for e in episodes_rows:
-        if str(e.get("policy")) == focus_policy and int(e.get("success", 0)) == 1:
-            base = ep_by_policy_key.get(("direct", int(e["family_id"]), str(e["true_state"])))
-            if base is not None and float(e["net_utility"]) > float(base["net_utility"]) + 1e-6:
-                improved_cases.append({"focus": e, "direct": base})
-                if len(improved_cases) >= 10:
-                    break
+    if policies:
+        section(
+            "inference",
+            "Inference",
+            "Goal and capability inference",
+            "<p>Each family has equal weight. Lower values indicate smaller errors for D, Brier, KL and update error.</p>"
+            + _summary(summary_rows, INFERENCE)
+            + '<p class="note">B excess and L shortfall compare beliefs with the reference for '
+            "low-strength agents who prefer A, start nearer B and have no cart at step 2. "
+            "Positive values indicate excess belief in B or insufficient belief in low strength.</p>",
+        )
+    if episodes_rows:
+        section(
+            "assistance",
+            "Assistance",
+            "Closed-loop assistance",
+            "<p>Rates are fractions of episodes. Net utility equals success minus total cost.</p>"
+            + _summary(summary_rows, CLOSED),
+        )
+    if paired_rows:
+        method = "Paired bootstrap over families"
+        if resamples:
+            method += f" · {resamples:,} resamples · seed {seed}"
+        section(
+            "intervals",
+            "Intervals",
+            "Paired differences",
+            f"<p>{method}. Points show left minus right. Lines show 95% percentile intervals. "
+            "The vertical mark denotes zero.</p>" + _forest(paired_rows),
+        )
+    if state_rows or updates_rows:
+        body = ""
+        if state_rows:
+            body = (
+                "<p>Mean probability of preferring A before and after cart delivery. "
+                "Bars show model probabilities from 0 to 1. Ticks show the reference. "
+                "Each pair reads model / reference. Update error uses all four joint states.</p>"
+                + _beliefs(state_rows)
+            )
+        section(
+            "cart",
+            "Cart intervention",
+            "Interactive Delayed-Cart Analysis",
+            body + _demo(updates_rows, focus),
+        )
+    if episodes_rows:
+        section("outcomes", "Failures", "Episode review", _outcomes(episodes_rows, focus))
 
-    def _fmt(v: Any) -> str:
-        if isinstance(v, float):
-            return f"{v:.4f}"
-        return html.escape(str(v))
-
-    def _render_table(rows: Sequence[Mapping[str, Any]]) -> str:
-        if not rows:
-            return "<p class='muted'>No rows available.</p>"
-        cols = list(rows[0].keys())
-        head = "".join(f"<th>{html.escape(c)}</th>" for c in cols)
-        body_lines = []
-        for r in rows:
-            tds = "".join(f"<td>{_fmt(r.get(c, ''))}</td>" for c in cols)
-            body_lines.append(f"<tr>{tds}</tr>")
-        return f"<table><thead><tr>{head}</tr></thead><tbody>{''.join(body_lines)}</tbody></table>"
-
-    payload_json = json.dumps(
-        {
-            "demo_cases": demo_cases,
-            "focus_policy": focus_policy,
-            "improved_cases": improved_cases,
-            "failure_cases": failure_cases,
-        },
-        ensure_ascii=False,
-    )
-
-    page = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>{html.escape(title)}</title>
-  <style>
-    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 24px auto; max-width: 1120px; color: #1f2937; background: #f8fafc; line-height: 1.5; }}
-    h1, h2, h3 {{ color: #0f172a; }}
-    .card {{ background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 18px 22px; margin-bottom: 20px; box-shadow: 0 1px 2px rgba(0,0,0,0.03); }}
-    table {{ width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }}
-    th, td {{ border: 1px solid #e2e8f0; padding: 7px 10px; text-align: left; }}
-    th {{ background: #f1f5f9; font-weight: 600; }}
-    tr:nth-child(even) {{ background: #f8fafc; }}
-    pre {{ background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 12.5px; white-space: pre-wrap; }}
-    button {{ background: #2563eb; color: #fff; border: none; border-radius: 6px; padding: 7px 14px; cursor: pointer; font-size: 13px; margin-right: 8px; }}
-    button.secondary {{ background: #475569; }}
-    .pill {{ display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #dbeafe; color: #1e40af; }}
-    .muted {{ color: #64748b; font-size: 13px; }}
-    .hidden {{ display: none; }}
-    .grid2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }}
-  </style>
-</head>
-<body>
-  <h1>{html.escape(title)}</h1>
-  <p class="muted">Offline standalone report (no external network required). Focus policy: <span class="pill">{html.escape(focus_policy)}</span></p>
-
-  <div class="card">
-    <h2>Table 1 &amp; 2: Summary Metrics (Inference &amp; Closed-Loop Assistance)</h2>
-    {_render_table(summary_rows)}
-  </div>
-
-  <div class="card">
-    <h2>Paired Family-Level Bootstrap (5,000 resamples, 95% CI, Left &minus; Right)</h2>
-    <p class="muted">For D / Brier / KL, negative is better. For Net Utility / Success, positive is better.</p>
-    {_render_table(paired_rows)}
-  </div>
-
-  <div class="card">
-    <h2>Interactive Delayed-Cart Belief Update Demo</h2>
-    <p class="muted">Inspect step 2 before cart delivery, then reveal step 3 response and hidden ground-truth state.</p>
-    <div style="margin-bottom: 12px;">
-      <label for="caseSelect"><strong>Select case:</strong> </label>
-      <select id="caseSelect"></select>
-      <button id="btnStep3">Reveal Step 3 (After Cart)</button>
-      <button id="btnTruth" class="secondary">Reveal Hidden State</button>
-    </div>
-    <div id="demoContainer"></div>
-  </div>
-
-  <div class="card">
-    <h2>Error Analysis: Improved vs Failure Closed-Loop Episodes ({html.escape(focus_policy)})</h2>
-    <div class="grid2">
-      <div>
-        <h3>Improved over Direct ({len(improved_cases)} shown)</h3>
-        <div id="improvedList"></div>
-      </div>
-      <div>
-        <h3>Remaining Failures ({len(failure_cases)} shown)</h3>
-        <div id="failureList"></div>
-      </div>
-    </div>
-  </div>
-
-  <script>
-    const DATA = {payload_json};
-    const sel = document.getElementById("caseSelect");
-    const container = document.getElementById("demoContainer");
-    let showStep3 = false;
-    let showTruth = false;
-
-    DATA.demo_cases.forEach((c, idx) => {{
-      const opt = document.createElement("option");
-      opt.value = idx;
-      opt.textContent = `Family #${{c.family_id}} (Case ${{idx + 1}})`;
-      sel.appendChild(opt);
-    }});
-
-    function renderDemo() {{
-      if (!DATA.demo_cases.length) {{
-        container.innerHTML = "<p class='muted'>No delayed-cart update rows available.</p>";
-        return;
-      }}
-      const c = DATA.demo_cases[Number(sel.value) || 0];
-      container.innerHTML = `
-        <p><strong>Step 2 (Before Cart)</strong> &mdash; Model P(prefer A): <b>${{c.p2_pref_A}}</b> | Reference Q(prefer A): <b>${{c.q2_pref_A}}</b></p>
-        <pre>${{c.step2_text}}</pre>
-        <div class="${{showStep3 ? '' : 'hidden'}}">
-          <p><strong>Step 3 (After Delayed Cart)</strong> &mdash; Model P(prefer A): <b>${{c.p3_pref_A}}</b> | Reference Q(prefer A): <b>${{c.q3_pref_A}}</b> | Update Err: <b>${{c.update_err}}</b></p>
-          <pre>${{c.step3_text}}</pre>
-        </div>
-        <div class="${{showTruth ? '' : 'hidden'}}">
-          <p><strong>Hidden Ground Truth State:</strong> <span class="pill">${{c.true_state}}</span></p>
-        </div>
-      `;
-    }}
-
-    sel.addEventListener("change", () => {{ showStep3 = false; showTruth = false; renderDemo(); }});
-    document.getElementById("btnStep3").addEventListener("click", () => {{ showStep3 = !showStep3; renderDemo(); }});
-    document.getElementById("btnTruth").addEventListener("click", () => {{ showTruth = !showTruth; renderDemo(); }});
-    renderDemo();
-
-    document.getElementById("improvedList").innerHTML = DATA.improved_cases.length
-      ? DATA.improved_cases.map(x => `<p class="muted">Fam #${{x.focus.family_id}} (${{x.focus.true_state}}): direct=${{x.direct.final_decision}} (net=${{x.direct.net_utility}}) &rarr; ${{DATA.focus_policy}}=${{x.focus.final_decision}} (net=${{x.focus.net_utility}})</p>`).join("")
-      : "<p class='muted'>None found in this run.</p>";
-
-    document.getElementById("failureList").innerHTML = DATA.failure_cases.length
-      ? DATA.failure_cases.map(e => `<p class="muted">Fam #${{e.family_id}} (${{e.true_state}}): decision=${{e.final_decision}}, picked=${{e.picked_box}}, cost=${{e.cost}}, net=${{e.net_utility}}</p>`).join("")
-      : "<p class='muted'>Zero failure episodes in this run.</p>";
-  </script>
-</body>
-</html>
+    nav = "".join(f'<a href="#{key}">{label}</a>' for key, label, _ in sections)
+    page = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>{escape(title)} · Evaluation report</title>
+<style>{STYLE}</style></head><body>
+<header><h1>{escape(title)}</h1><p>{" &nbsp; / &nbsp; ".join(escape(m) for m in meta if m)}</p></header>
+<nav>{nav}</nav>
+<main>{"".join(content for _, _, content in sections)}</main>
+<script>{SCRIPT}</script></body></html>
 """
     out_html.parent.mkdir(parents=True, exist_ok=True)
     out_html.write_text(page, encoding="utf-8")
     return out_html
+
+
+SCRIPT = """
+for (const group of document.querySelectorAll('.switch')) {
+  const select = group.querySelector('select');
+  const panels = group.querySelectorAll('.panel');
+  function update() {
+    panels.forEach((p, i) => {
+      p.hidden = i !== select.selectedIndex;
+      p.querySelectorAll('details').forEach(d => d.open = false);
+    });
+  }
+  select.addEventListener('change', update);
+  update();
+}
+const policy = document.querySelector('#policy');
+if (policy) {
+  policy.addEventListener('change', () => {
+    for (const row of document.querySelectorAll('#failures tbody tr')) {
+      row.hidden = policy.selectedIndex !== 0 && row.cells[0].textContent !== policy.value;
+    }
+  });
+}
+document.documentElement.classList.add('js');
+"""
+
+
+STYLE = """
+:root {color-scheme:light; --ink:#192b40; --muted:#4d6075; --accent:#1554a6;
+       --line:#d9e0e9; --wash:#edf4fc; --paper:#fff; --bar:#5185c6}
+* {box-sizing:border-box}
+body {max-width:1120px; margin:auto; padding:36px 32px 70px; color:var(--ink);
+      background:var(--paper); font:15px/1.55 system-ui,sans-serif}
+h1,h2 {font-family:Georgia,serif; margin:0; letter-spacing:-.025em; line-height:1.15}
+h1 {font-size:clamp(36px,5vw,54px)}
+h2 {font-size:clamp(25px,3vw,32px)}
+h3,h4 {margin:14px 0 8px}
+p {margin:8px 0 18px; max-width:86ch; color:var(--muted)}
+header {border-top:4px solid var(--ink); padding-top:22px}
+header p {color:var(--accent); font-size:14px; font-weight:600; max-width:none}
+nav {display:flex; flex-wrap:wrap; gap:6px 24px; padding:10px 0; border-block:1px solid var(--line)}
+a,summary {color:var(--accent); font-weight:600; text-decoration:none}
+a:hover,summary:hover {text-decoration:underline}
+section {padding-top:38px; min-width:0}
+.note {margin:12px 0 0; max-width:none; font-size:13px}
+.scroll {overflow:auto; max-width:100%}
+table {width:100%; border-collapse:collapse; white-space:nowrap; font-size:14px;
+       font-variant-numeric:tabular-nums; text-align:right; border-block:1.5px solid var(--ink)}
+td,th {padding:7px 11px}
+th:first-child {text-align:left; padding-left:6px; position:sticky; left:0;
+                z-index:1; background:var(--paper)}
+thead {border-bottom:1px solid var(--muted)}
+thead th {font-size:13px; color:var(--muted)}
+tbody tr+tr {border-top:1px solid var(--line)}
+tbody tr:hover,tbody tr:hover th {background:var(--wash)}
+.value {color:var(--accent); font-weight:650}
+.forest,.belief {display:inline-block; width:clamp(106px,17vw,240px); position:relative;
+                 vertical-align:middle; height:2px; background:var(--line)}
+.forest i,.belief i {position:absolute; height:24px; width:1px; top:-11px; background:var(--muted)}
+.forest b,.forest span {position:absolute; height:3px; top:-.5px; background:var(--accent)}
+.forest span {height:9px; width:9px; border-radius:50%; top:-3.5px; margin-left:-4.5px}
+.belief {width:clamp(80px,11vw,155px); height:9px; margin-right:6px}
+.belief b {display:block; height:100%; background:var(--bar)}
+.belief i {height:17px; width:2px; top:-4px; background:var(--ink)}
+label {display:none; font-weight:600; font-size:14px; margin:4px 0 14px}
+.js label {display:inline-block}
+.js .panel h3 {display:none}
+select {color:var(--ink); background:var(--paper); padding:7px 10px; margin-left:6px;
+        border:1px solid var(--muted); border-radius:5px; font:inherit}
+select,summary {cursor:pointer}
+:focus-visible {outline:3px solid var(--accent); outline-offset:3px}
+pre {padding:16px; margin:12px 0; font:13px/1.6 ui-monospace,monospace; background:var(--wash);
+     white-space:pre-wrap; overflow-wrap:anywhere; border-left:3px solid var(--bar)}
+summary {padding:9px 0}
+details {margin-top:6px}
+#failures .scroll {max-height:60vh}
+#failures thead th {position:sticky; top:0; background:var(--paper); z-index:2}
+@media (max-width:700px) {
+  body {padding:18px 16px 50px; font-size:14px}
+  nav {gap:5px 16px}
+  section {padding-top:28px}
+  td,th {padding:7px}
+  table {font-size:13px}
+}
+@media screen and (prefers-color-scheme:dark) {
+  :root {--paper:#101a28; --ink:#eff5ff; --muted:#b2c0d0; --line:#37485c;
+         --wash:#1e3148; --accent:#91c4ff; --bar:#74a4dd}
+}
+@media print {
+  body {padding:0; font-size:10pt}
+  .js label,nav {display:none}
+  .js .panel h3,.panel[hidden] {display:block}
+  tr[hidden] {display:table-row}
+  table,thead th {font-size:8pt}
+  td,th {padding:3px}
+  h2,h3,h4,p {break-after:avoid}
+  tr,.panel {break-inside:avoid}
+  .scroll,#failures .scroll {max-height:none; overflow:visible}
+  .forest,.belief {width:85px; print-color-adjust:exact}
+}
+"""
