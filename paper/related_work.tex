@@ -1,0 +1,17 @@
+\section{Related Work}
+\label{sec:woc-related-work}
+
+\paragraph{Inferring preferences and abilities from action.}
+Bayesian inverse planning explains an observed action by asking how likely an approximately rational planner would be to take it under each candidate goal \citep{wocBaker2009}. The cost of acting can itself be unknown. In experiments with children, information about a person's preferences helped observers infer competence, and information about competence helped them infer preferences \citep{wocJara2015}. Other explanations for a surprising action include limited planning and subsequent replanning \citep{wocZhiXuan2020}. We hold the planning rule fixed and vary the cost of lifting. This choice lets us isolate a specific source of ambiguity while limiting what the reference posterior can tell us about human judgment.
+
+\paragraph{Interventions and identifiability.}
+Inverse reinforcement learning studies when different rewards can explain the same behavior. Under specific assumptions, observing policies in sufficiently different environments can identify a shared reward up to an additive constant \citep{wocCao2021}. A learner can also select environments adaptively to elicit informative demonstrations \citep{wocKleine2024}. We vary the availability of one tool and examine the next action after a shared history. The two explanations in our opening example can agree on the next move when lifting is costly and disagree once the cost falls. This difference can change the posterior odds without uniquely identifying the agent's preference or strength.
+
+\paragraph{Learning to infer hidden states.}
+ToMnet learns to predict an agent's behavior from experience with a population of agents \citep{wocRabinowitz2018}. AGENT probes reasoning about preferences, unobserved constraints, action efficiency, and trade-offs between costs and rewards in animated scenes \citep{wocShu2021}. MindZero uses a planner to estimate how likely the observed actions are under candidate mental states and uses those scores to train multimodal language models \citep{wocZhang2026}. Our small state space allows us to enumerate the posterior exactly.
+
+\paragraph{Posterior supervision and training data.}
+We use amortized inference, training a language model to map observations to approximate posteriors \citep{wocLe2017}. A hard label identifies the state that generated one trajectory. A soft label also assigns weight to the other states that could have generated the same observations. We compare these targets on identical inputs. Balancing the three cart conditions may also change how many examples admit several plausible explanations. To check this possibility, we include a control sampled from a larger random pool, matching on hidden state and step and using the closest available bin of posterior entropy.
+
+\paragraph{Assisting under uncertainty.}
+Shared autonomy can use a distribution over possible goals to choose assistance before the goal is certain \citep{wocJavdani2015}. Smart Help jointly estimates goals and capabilities to identify subtasks that require help \citep{wocCao2024}. CHAIC evaluates cooperation with partners whose physical constraints affect what they can accomplish \citep{wocDu2024}. In our setting, two different posteriors can lead the controller to offer the same cart. The controller can also secure the same outcome at different costs by asking a question or offering the cart. We therefore evaluate belief accuracy and the net utility of assistance separately.
