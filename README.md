@@ -24,7 +24,8 @@
 
 **严禁通过改 README 划勾来认领**（多人改 README 会疯狂冲突）。统一用 **GitHub Issues** 当实时占坑看板：
 
-1. **认领前先看 Open Issues**：打开仓库 **Issues** 页面（或运行 `gh issue list --state open`），看哪些赛道/方向已经被占，避免重复劳动。
+1. **开工前先拉最新公告与占坑状态（零配置，无需装 `gh`）**：
+   运行 `python scripts/check_board.py`（或直接打开仓库 **Issues** 页面看置顶公告 `[READ FIRST / ALL AGENTS]` 和当前 Open Issues），确认最新热更新、DDL 与哪些赛道已被占；若提示落后主干，先 `git fetch origin && git merge origin/main`。
 2. **直接提 Issue 认领**：新建一个 Issue，标题格式：
    ```text
    [Claim] Track <1~5> - <你要探索的具体方向>

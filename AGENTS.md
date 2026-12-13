@@ -2,9 +2,17 @@
 
 本仓库已有一套跑通的 v1 基线代码。各位同学的 AI 智能体可以充分自由发挥、探索优化，但必须遵守下面 **6 条底线**，确保 5 个人的改进**正交可叠加、不互相破坏**：
 
-## 1. 先查 Open Issues，再提 Issue 认领
-- 开工前先查看 GitHub 仓库当前的 Open Issues（如 `gh issue list --state open`），**不要重复认领已被队友占用的 Track 或子方向**。
-- 认领时直接创建一个 Issue，标题格式：`[Claim] Track <1~5> - <具体探索方向>`（见 `README.md` 中的 5 条正交赛道表）。**不要去改 `README.md` 划勾**。
+## 1. 先跑热更新检查，再提 Issue 认领（零配置，无需 `gh`）
+- **开工前与提 PR 前，必须先运行**：
+  ```bash
+  python scripts/check_board.py
+  ```
+  该脚本仅依赖 Python 标准库（无需 `gh` 或登录），会自动拉取 GitHub 置顶公告（最新热更新、DDL、数据冻结状态）、所有已认领 Open Issues，以及检测本地分支是否落后于 `origin/main`。
+- 如果脚本提示 `OUTDATED`，必须先同步最新主干再继续开发或跑 `val` 复测：
+  ```bash
+  git fetch origin && git merge origin/main
+  ```
+- **不要重复认领已被队友占用的 Track 或子方向**。认领时直接在 GitHub 网页新建 Issue，标题格式：`[Claim] Track <1~5> - <具体探索方向>`。**不要改 `README.md` 划勾**。
 
 ## 2. 严守正交文件边界（禁止跨赛道乱改）
 - 只修改自己所认领 Track 在 `README.md` 中对应的独占文件及对应单元测试。
