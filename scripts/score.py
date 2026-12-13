@@ -1,20 +1,33 @@
-"""Score a completed run directory: writes summary.csv, paired.csv, updates.csv, and report.html."""
+"""Validate a run and export family-level metrics, diagnostics and an offline report."""
 
 from __future__ import annotations
 
 import argparse
 import csv
 import json
+import math
 from collections import defaultdict
+from itertools import product
 from pathlib import Path
 from typing import Any
 
 from woc.eval.bootstrap import paired_family_bootstrap
-from woc.eval.metrics import compute_family_inference_metrics
-from woc.eval.report import build_offline_html_report
+from woc.eval.metrics import compute_family_inference_metrics, failure_reason, summarize_updates
+from woc.eval.report import build_offline_html_report, export_paper
 from woc.modeling.infer import load_jsonl
+from woc.schema import (
+    CANONICAL_STATES,
+    VALID_CART_TIMINGS,
+    VALID_STEPS,
+    validate_prediction_record,
+    validate_prefix_sample,
+)
+from woc.tracking import save_run_record
 
-DEFAULT_PAIRS: tuple[tuple[str, str], ...] = (
+OOD_SPLITS = ("ood_terrain", "ood_rewrite")
+MODELS = ("direct", "multi", "IS", "RS", "IH", "RH", "MS")
+REFERENCES = ("oracle_ref", "always_offer", "ask_first", "goal_only")
+DEFAULT_PAIRS = (
     ("IS", "RS"),
     ("IS", "IH"),
     ("IS", "MS"),
@@ -24,198 +37,309 @@ DEFAULT_PAIRS: tuple[tuple[str, str], ...] = (
     ("IH", "RH"),
     ("multi", "direct"),
 )
+CL_FIELDS = {
+    "cl_success": "success",
+    "cl_wrong_help": "wrong_help",
+    "cl_ask": "asked",
+    "cl_cart": "offered_cart",
+    "cl_cost": "cost",
+    "cl_net_utility": "net_utility",
+}
+Row = dict[str, Any]
 
 
-def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not rows:
-        return
-    cols = list(rows[0].keys())
+def _write_csv(path: Path, rows: list[Row], fields: tuple[str, ...] = ()) -> None:
+    # Overwrite even an empty table on rerun, so an old failure cannot survive a clean run.
     with path.open("w", encoding="utf-8", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=cols)
-        w.writeheader()
-        w.writerows(rows)
+        if fields or rows:
+            writer = csv.DictWriter(f, fieldnames=fields or tuple(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
 
 
-def _load_episodes_csv(path: Path) -> list[dict[str, Any]]:
+def _evaluation_samples(data_dir: Path, split: str, manifest: Row) -> dict[str, Row]:
+    samples: dict[str, Row] = {}
+    keys = set()
+    for row in load_jsonl(data_dir / f"{split}_eval.jsonl"):
+        validate_prefix_sample(row)
+        sid = row["sample_id"]
+        if row["split"] != split or row["condition"] != "eval":
+            raise ValueError(f"{sid}: expected {split} evaluation sample")
+        key = (row["family_id"], row["true_state"], row["cart_timing"], row["step"])
+        if sid in samples or key in keys:
+            raise ValueError(f"Duplicate evaluation sample {sid} or prefix {key}")
+        keys.add(key)
+        samples[sid] = row
+    families = {r["family_id"] for r in samples.values()}
+    expected = set(product(families, CANONICAL_STATES, VALID_CART_TIMINGS, VALID_STEPS))
+    if not samples or keys != expected:
+        raise ValueError(
+            f"Incomplete {split} evaluation data. Missing {sorted(expected - keys)[:3]}"
+        )
+    if manifest:
+        # Rewrites use the same layouts as test. The generator only lists their row count.
+        counts = manifest["families"]
+        layout_split = "test" if split == "ood_rewrite" and split not in counts else split
+        if len(families) != counts[layout_split]:
+            raise ValueError(f"{split} family count does not match manifest.json")
+        expected_rows = manifest.get("counts", {}).get(f"{split}_eval")
+        if expected_rows is not None and len(samples) != expected_rows:
+            raise ValueError(f"{split} sample count does not match manifest.json")
+    return samples
+
+
+def _predictions(path: Path, samples: dict[str, Row]) -> dict[str, list[float]]:
+    by_id = {}
+    for index, row in enumerate(load_jsonl(path), 1):
+        try:
+            validate_prediction_record(row)
+        except ValueError as exc:
+            raise ValueError(f"{path.name}: record {index}: {exc}") from exc
+        sid = row["sample_id"]
+        if sid in by_id:
+            raise ValueError(f"{path.name}: duplicate prediction {sid}")
+        if sid not in samples:
+            raise ValueError(f"{path.name}: unknown sample {sid}")
+        for key in ("family_id", "cart_timing", "step", "split"):
+            if key in row and row[key] != samples[sid][key]:
+                raise ValueError(f"{path.name}: {sid} has mismatched {key}")
+        by_id[sid] = row["probs"]  # Already canonical in the stored predictions.
+    missing = samples.keys() - by_id.keys()
+    if missing:
+        raise ValueError(f"{path.name}: missing {len(missing)} predictions, e.g. {min(missing)}")
+    return by_id
+
+
+def _load_episodes_csv(path: Path, expected: set[tuple[int, str]]) -> list[Row]:
     if not path.exists():
         return []
-    rows: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8", newline="") as f:
-        for row in csv.DictReader(f):
-            rows.append(
-                {
-                    "policy": row["policy"],
-                    "family_id": int(row["family_id"]),
-                    "true_state": row["true_state"],
-                    "first_action": row["first_action"],
-                    "final_decision": row["final_decision"],
-                    "asked": int(row["asked"]),
-                    "offered_cart": int(row["offered_cart"]),
-                    "helped_box": row["helped_box"],
-                    "wrong_help": int(row["wrong_help"]),
-                    "picked_box": row["picked_box"],
-                    "success": int(row["success"]),
-                    "cost": float(row["cost"]),
-                    "net_utility": float(row["net_utility"]),
-                }
+    rows: list[Row] = []
+    seen = defaultdict(set)
+    with path.open(encoding="utf-8", newline="") as f:
+        for line, ep in enumerate(csv.DictReader(f), 2):
+            where = f"{path.name}:{line}"
+            policy = ep["policy"]
+            ep["family_id"] = int(ep["family_id"])
+            key = (ep["family_id"], ep["true_state"])
+            if not policy or key not in expected or key in seen[policy]:
+                raise ValueError(f"{where}: unexpected or duplicate episode {policy} {key}")
+            seen[policy].add(key)
+            for name in ("success", "asked", "offered_cart", "wrong_help"):
+                ep[name] = int(ep[name])
+                if ep[name] not in (0, 1):
+                    raise ValueError(f"{where}: invalid {name}")
+            ep["cost"] = float(ep["cost"])
+            ep["net_utility"] = float(ep["net_utility"])
+            preferred = ep["true_state"][0]
+            if ep["picked_box"] not in ("A", "B", "TIMEOUT") or ep["success"] != (
+                ep["picked_box"] == preferred
+            ):
+                raise ValueError(f"{where}: picked_box contradicts success")
+            if ep["helped_box"] not in ("", "A", "B") or ep["wrong_help"] != (
+                bool(ep["helped_box"]) and ep["helped_box"] != preferred
+            ):
+                raise ValueError(f"{where}: helped_box contradicts wrong_help")
+            if ep["helped_box"] and ep["helped_box"] != ep["picked_box"]:
+                raise ValueError(f"{where}: helped_box contradicts picked_box")
+            if not (0 <= ep["cost"] < math.inf) or not math.isclose(
+                ep["net_utility"], ep["success"] - ep["cost"], abs_tol=1e-6
+            ):
+                raise ValueError(f"{where}: expected net_utility = success - cost")
+            rows.append(ep)
+    if not rows:
+        raise ValueError("Empty episodes.csv")
+    for policy, keys in seen.items():
+        if keys != expected:
+            raise ValueError(f"{policy}: missing episodes {sorted(expected - keys)[:3]}")
+    return rows
+
+
+def _closed_loop(rows: list[Row]) -> dict[str, dict[int, Row]]:
+    groups = defaultdict(list)
+    for ep in rows:
+        groups[ep["policy"], ep["family_id"]].append(ep)
+    scores = defaultdict(dict)
+    for (policy, fid), episodes in groups.items():
+        scores[policy][fid] = {
+            metric: sum(ep[col] for ep in episodes) / len(episodes)
+            for metric, col in CL_FIELDS.items()
+        }
+    return scores
+
+
+def _paired_rows(scores: dict[str, dict[int, Row]], resamples: int, seed: int) -> list[Row]:
+    rows = []
+    pairs = DEFAULT_PAIRS + tuple(("IS", ref) for ref in REFERENCES)
+    for left, right in pairs:
+        if left not in scores or right not in scores:
+            continue
+        for metric in (
+            "D",
+            "brier",
+            "kl",
+            "cl_net_utility",
+            "update_err",
+            "cl_success",
+            "cl_wrong_help",
+        ):
+            if not all(metric in values for p in (left, right) for values in scores[p].values()):
+                continue
+            lhs, rhs = (
+                {fid: values[metric] for fid, values in scores[p].items()} for p in (left, right)
             )
+            result = paired_family_bootstrap(lhs, rhs, n_resamples=resamples, seed=seed)
+            rows.append({"comparison": f"{left} - {right}", "metric": metric, **result})
     return rows
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Compute summary.csv, paired.csv, and report.html.")
-    parser.add_argument("--data-dir", required=True, help="e.g., data/data-v1-prelim")
-    parser.add_argument("--run-dir", required=True, help="e.g., runs/prelim_s17")
-    parser.add_argument("--split", default="test", choices=["val", "test"])
-    parser.add_argument("--out-dir", required=True, help="e.g., results/prelim_s17")
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="For OOD use run_infer.py to write preds_<policy>_<split>.jsonl in --run-dir. "
+        "OOD scoring uses only these predictions and writes to --out-dir/<split>/.",
+    )
+    parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument("--split", default="test", choices=["val", "test", *OOD_SPLITS])
+    parser.add_argument("--backend", choices=["mock", "hf"], help="Label standalone predictions.")
+    parser.add_argument(
+        "--paper",
+        action="store_true",
+        help="Export LaTeX tables and vector PDFs in paper/ (requires matplotlib).",
+    )
+    parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--resamples", type=int, default=5000)
     parser.add_argument("--seed", type=int, default=17)
     args = parser.parse_args()
+    if args.resamples <= 0:
+        parser.error("--resamples must be positive")
 
-    data_dir = Path(args.data_dir)
-    run_dir = Path(args.run_dir)
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    eval_samples = load_jsonl(data_dir / f"{args.split}_eval.jsonl")
-    episodes_rows = _load_episodes_csv(run_dir / "episodes.csv")
-
-    # Group closed-loop metrics by policy and family
-    cl_by_policy_fam: dict[str, dict[int, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
-    for ep in episodes_rows:
-        cl_by_policy_fam[ep["policy"]][ep["family_id"]].append(ep)
-
-    fam_inf_by_policy: dict[str, dict[int, dict[str, float]]] = {}
-    updates_for_report: list[dict[str, Any]] = []
-    summary_rows: list[dict[str, Any]] = []
-
-    candidate_policies = ["direct", "multi", "IS", "RS", "IH", "RH", "MS"]
-    for pname in candidate_policies:
-        pred_file = run_dir / f"preds_{pname}_{args.split}.jsonl"
-        if not pred_file.exists():
-            continue
-        preds_list = load_jsonl(pred_file)
-        preds_by_id = {str(r["sample_id"]): r["probs"] for r in preds_list}
-        fam_m, overall, upd_rows = compute_family_inference_metrics(eval_samples, preds_by_id)
-        fam_inf_by_policy[pname] = fam_m
-        if pname == "IS" or (not updates_for_report and pname == "multi"):
-            updates_for_report = upd_rows
-
-        row: dict[str, Any] = {"policy": pname, **overall}
-        if pname in cl_by_policy_fam:
-            fams = sorted(cl_by_policy_fam[pname].keys())
-            row["cl_success"] = sum(
-                sum(e["success"] for e in cl_by_policy_fam[pname][f]) / len(cl_by_policy_fam[pname][f])
-                for f in fams
-            ) / len(fams)
-            row["cl_wrong_help"] = sum(
-                sum(e["wrong_help"] for e in cl_by_policy_fam[pname][f]) / len(cl_by_policy_fam[pname][f])
-                for f in fams
-            ) / len(fams)
-            row["cl_ask"] = sum(
-                sum(e["asked"] for e in cl_by_policy_fam[pname][f]) / len(cl_by_policy_fam[pname][f])
-                for f in fams
-            ) / len(fams)
-            row["cl_cart"] = sum(
-                sum(e["offered_cart"] for e in cl_by_policy_fam[pname][f]) / len(cl_by_policy_fam[pname][f])
-                for f in fams
-            ) / len(fams)
-            row["cl_cost"] = sum(
-                sum(e["cost"] for e in cl_by_policy_fam[pname][f]) / len(cl_by_policy_fam[pname][f])
-                for f in fams
-            ) / len(fams)
-            row["cl_net_utility"] = sum(
-                sum(e["net_utility"] for e in cl_by_policy_fam[pname][f]) / len(cl_by_policy_fam[pname][f])
-                for f in fams
-            ) / len(fams)
-        summary_rows.append(row)
-
-    # Also add non-LLM closed-loop baselines to summary table
-    for bname in ("oracle_ref", "always_offer", "ask_first", "goal_only"):
-        if bname not in cl_by_policy_fam:
-            continue
-        fams = sorted(cl_by_policy_fam[bname].keys())
-        summary_rows.append(
-            {
-                "policy": bname,
-                "n_families": float(len(fams)),
-                "D": "",
-                "brier": "",
-                "kl": "",
-                "update_err": "",
-                "diag_n": "",
-                "B_excess": "",
-                "L_shortfall": "",
-                "cl_success": sum(
-                    sum(e["success"] for e in cl_by_policy_fam[bname][f]) / len(cl_by_policy_fam[bname][f])
-                    for f in fams
-                ) / len(fams),
-                "cl_wrong_help": sum(
-                    sum(e["wrong_help"] for e in cl_by_policy_fam[bname][f]) / len(cl_by_policy_fam[bname][f])
-                    for f in fams
-                ) / len(fams),
-                "cl_ask": sum(
-                    sum(e["asked"] for e in cl_by_policy_fam[bname][f]) / len(cl_by_policy_fam[bname][f])
-                    for f in fams
-                ) / len(fams),
-                "cl_cart": sum(
-                    sum(e["offered_cart"] for e in cl_by_policy_fam[bname][f]) / len(cl_by_policy_fam[bname][f])
-                    for f in fams
-                ) / len(fams),
-                "cl_cost": sum(
-                    sum(e["cost"] for e in cl_by_policy_fam[bname][f]) / len(cl_by_policy_fam[bname][f])
-                    for f in fams
-                ) / len(fams),
-                "cl_net_utility": sum(
-                    sum(e["net_utility"] for e in cl_by_policy_fam[bname][f]) / len(cl_by_policy_fam[bname][f])
-                    for f in fams
-                ) / len(fams),
-            }
-        )
-
-    # Paired family-level bootstrap table
-    paired_rows: list[dict[str, Any]] = []
-    for left, right in DEFAULT_PAIRS:
-        if left in fam_inf_by_policy and right in fam_inf_by_policy:
-            for metric in ("D", "brier", "kl"):
-                res = paired_family_bootstrap(
-                    {f: m[metric] for f, m in fam_inf_by_policy[left].items()},
-                    {f: m[metric] for f, m in fam_inf_by_policy[right].items()},
-                    n_resamples=args.resamples,
-                    seed=args.seed,
-                )
-                paired_rows.append({"comparison": f"{left} - {right}", "metric": metric, **res})
-        if left in cl_by_policy_fam and right in cl_by_policy_fam:
-            left_net = {
-                f: sum(e["net_utility"] for e in eps) / len(eps)
-                for f, eps in cl_by_policy_fam[left].items()
-            }
-            right_net = {
-                f: sum(e["net_utility"] for e in eps) / len(eps)
-                for f, eps in cl_by_policy_fam[right].items()
-            }
-            res = paired_family_bootstrap(
-                left_net, right_net, n_resamples=args.resamples, seed=args.seed
-            )
-            paired_rows.append({"comparison": f"{left} - {right}", "metric": "cl_net_utility", **res})
-
-    _write_csv(out_dir / "summary.csv", summary_rows)
-    _write_csv(out_dir / "paired.csv", paired_rows)
-    if updates_for_report:
-        _write_csv(
-            out_dir / "updates.csv",
-            [{k: v for k, v in u.items() if k not in ("step2_text", "step3_text")} for u in updates_for_report],
-        )
-
-    report_path = build_offline_html_report(
-        summary_rows=summary_rows,
-        paired_rows=paired_rows,
-        updates_rows=updates_for_report,
-        episodes_rows=episodes_rows,
-        out_html=out_dir / "report.html",
+    run, out, split = args.run_dir, args.out_dir, args.split
+    ood = split in OOD_SPLITS
+    if ood:
+        out = out / split
+    # run_night writes unqualified plan and episodes files for val/test only. In particular,
+    # test and ood_rewrite share IDs, so a key check alone would admit the wrong episodes.
+    plan_path = run / "plan.json"
+    plan = None
+    if not ood and plan_path.exists():
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        if args.backend and plan.get("backend", args.backend) != args.backend:
+            parser.error("--backend conflicts with plan.json")
+    backend = (plan or {}).get("backend", args.backend)
+    manifest_path = args.data_dir / "manifest.json"
+    manifest = (
+        json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
     )
-    print(json.dumps({"summary_rows": len(summary_rows), "paired_rows": len(paired_rows), "report": str(report_path)}, indent=2))
+    samples = _evaluation_samples(args.data_dir, split, manifest)
+    keys = {(s["family_id"], s["true_state"]) for s in samples.values()}
+    episodes = [] if ood else _load_episodes_csv(run / "episodes.csv", keys)
+    closed = _closed_loop(episodes)
+    files = {p: run / f"preds_{p}_{split}.jsonl" for p in MODELS}
+    models = [p for p in MODELS if files[p].exists()]
+
+    # Standalone inference has no plan. A run_night directory must match its declared plan.
+    if plan is not None:
+        if plan["split"] != split:
+            raise ValueError(f"plan.json split {plan['split']} does not match {split}")
+        expected = {"direct", "multi", *plan["groups"]}
+        if expected != set(models):
+            raise ValueError(f"Predictions differ from plan.json: {sorted(expected ^ set(models))}")
+        policies = expected.union(REFERENCES)
+        if policies != closed.keys():
+            raise ValueError(f"Episodes differ from plan.json: {sorted(policies ^ closed.keys())}")
+    if not models and not closed:
+        raise ValueError(f"No {split} predictions or episodes in {run}")
+
+    focus = next((p for p in ("IS", "multi", *models) if p in models), None)
+    summary, state_rows, updates = [], [], []
+    scores = {}
+    for policy in dict.fromkeys([*models, *REFERENCES, *closed]):
+        if policy not in models and policy not in closed:
+            continue
+        family = {}
+        row = {"policy": policy, "n_families": float(len(closed.get(policy, {})))}
+        if policy in models:
+            preds = _predictions(files[policy], samples)
+            family, overall, pairs = compute_family_inference_metrics(list(samples.values()), preds)
+            row.update(overall)
+            state_rows.extend(summarize_updates(policy, pairs))
+            if policy == focus:
+                updates = pairs
+        if policy in closed:
+            cl = closed[policy]
+            for fid, metrics in cl.items():
+                family.setdefault(fid, {}).update(metrics)
+            for metric in CL_FIELDS:
+                row[metric] = sum(cl[f][metric] for f in sorted(cl)) / len(cl)
+        scores[policy] = family
+        summary.append(row)
+
+    paired = _paired_rows(scores, args.resamples, args.seed)
+    failures = [dict(ep, reason=failure_reason(ep)) for ep in episodes if not ep["success"]]
+    out.mkdir(parents=True, exist_ok=True)
+    columns = tuple(dict.fromkeys(k for row in summary for k in row))
+    _write_csv(out / "summary.csv", summary, columns)
+    _write_csv(out / "paired.csv", paired)
+    _write_csv(out / "by_state.csv", state_rows)
+    _write_csv(out / "failures.csv", failures, (*episodes[0], "reason") if episodes else ())
+    _write_csv(
+        out / "updates.csv",
+        [
+            {
+                k: round(v, 6) if isinstance(v, float) else v
+                for k, v in u.items()
+                if k not in ("step2_text", "step3_text")
+            }
+            for u in updates
+        ],
+    )
+    report_path = build_offline_html_report(
+        summary_rows=summary,
+        paired_rows=paired,
+        updates_rows=updates,
+        episodes_rows=episodes,
+        state_rows=state_rows,
+        focus_policy=focus,
+        split=split,
+        backend=backend,
+        resamples=args.resamples,
+        seed=args.seed,
+        out_html=out / "report.html",
+    )
+    if args.paper or ood:
+        # Keep evaluation provenance separate from the training records of individual groups.
+        record_path = save_run_record(
+            out / "evaluation",
+            exp_id=f"{run.name}_{split}",
+            group="eval",
+            seed=args.seed,
+            data_version=manifest.get("data_version", "unknown"),
+            config_path="manifest.json",
+            metrics={"policies": len(summary), "prefixes": len(samples), "episodes": len(episodes)},
+            extra={
+                "split": split,
+                "backend": backend,
+                "resamples": args.resamples,
+                "models": models,
+                "run_seed": (plan or {}).get("seed"),
+            },
+            repo_dir=Path(__file__).resolve().parents[1],
+        )
+        if args.paper:
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            export_paper(out / "paper", summary, paired, state_rows, record)
+    print(
+        json.dumps(
+            {
+                "summary_rows": len(summary),
+                "paired_rows": len(paired),
+                "failures": len(failures),
+                "report": str(report_path),
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
