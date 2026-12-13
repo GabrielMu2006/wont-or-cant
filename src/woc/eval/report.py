@@ -466,3 +466,255 @@ details {margin-top:6px}
   .forest,.belief {width:85px; print-color-adjust:exact}
 }
 """
+
+
+# Optional paper export. Keep matplotlib out of the CLI's default, CPU-only scoring path.
+_TEX_SPECIAL = str.maketrans(
+    {ch: "\\" + ch for ch in "#$%&_{}"}
+    | {"\\": r"\textbackslash{}", "~": r"\textasciitilde{}", "^": r"\textasciicircum{}"}
+)
+
+
+def _tex(value: Any) -> str:
+    return " ".join(str(value).split()).translate(_TEX_SPECIAL)
+
+
+def _latex_tables(rows: Sequence[Row], paired: Sequence[Row], context: str) -> str:
+    """A drop-in LaTeX fragment using only booktabs and the surrounding document width."""
+    specs = (
+        (
+            INFERENCE,
+            r"Joint inference",
+            r"Policy & $D$ & Brier & KL & Update & $n$ & $B_{ex}$ & $L_{sf}$",
+            (
+                r"Lower is better for the first four scores. $n$ counts step-2 no-cart AL cases "
+                r"closer to B. $B_{ex}$ and $L_{sf}$ are signed excess preference for B and "
+                r"shortfall in low-strength belief relative to the reference."
+            ),
+        ),
+        (
+            CLOSED,
+            "Closed-loop assistance",
+            "Policy & Success & Wrong help & Ask & Offer & Cost & Net",
+            (
+                "The first four columns after policy are rates. Net utility equals success minus "
+                "total cost. Higher net utility is better."
+            ),
+        ),
+    )
+    lines = [r"% Requires \usepackage{booktabs}"]
+    for fields, title, header, note in specs:
+        subset = [row for row in rows if next(iter(fields)) in row]
+        if not subset:
+            continue
+        lines.extend(
+            [
+                r"\begin{table}[!htbp]\centering\small",
+                r"\caption{" + title + ". " + _tex(context) + ".}",
+                r"\setlength{\tabcolsep}{2pt}\renewcommand{\arraystretch}{1.14}",
+                r"\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}l"
+                + "r" * len(fields)
+                + "@{}}",
+                r"\toprule",
+                header + r" \\",
+                r"\midrule",
+            ]
+        )
+        for row in subset:
+            cells = [_tex(row["policy"])]
+            for key in fields:
+                v = row[key]
+                if not math.isfinite(v):
+                    cells.append("---")
+                else:
+                    cells.append(str(int(v)) if key == "diag_n" else f"{v:.4f}")
+            lines.append(" & ".join(cells) + r" \\")
+        lines.extend(
+            [
+                r"\bottomrule",
+                r"\end{tabular*}\par\smallskip",
+                r"\parbox{\linewidth}{\footnotesize " + note + "}",
+                r"\end{table}",
+                "",
+            ]
+        )
+    intervals = defaultdict(dict)
+    for pair in paired:
+        if pair["metric"] in ("D", "cl_net_utility"):
+            diff, low, high = (pair[k] for k in ("diff_left_minus_right", "ci95_low", "ci95_high"))
+            intervals[pair["comparison"]][pair["metric"]] = (
+                rf"$ {diff:+z.5f}\;[{low:+z.5f}, {high:+z.5f}]$"
+            )
+    if intervals:
+        labels = {"D": r"$\Delta D$", "cl_net_utility": r"$\Delta$ net utility"}
+        keys = [k for k in labels if any(k in row for row in intervals.values())]
+        lines.extend(
+            [
+                r"\begin{table}[!htbp]\centering\footnotesize",
+                r"\caption{Paired differences with 95\% intervals. " + _tex(context) + ".}",
+                r"\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}l" + "r" * len(keys) + "@{}}",
+                r"\toprule",
+                "Left minus right & " + " & ".join(labels[k] for k in keys) + r" \\",
+                r"\midrule",
+            ]
+        )
+        for name, row in intervals.items():
+            cells = [_tex(name), *(row.get(k, "---") for k in keys)]
+            lines.append(" & ".join(cells) + r" \\")
+        lines.extend([r"\bottomrule", r"\end{tabular*}", r"\end{table}", ""])
+    return "\n".join(lines)
+
+
+def _effect_plot(fig: Any, pairs: Sequence[Row]) -> None:
+    """Each axis is a single metric. Show zero explicitly, even for one-sided intervals."""
+    metrics = {
+        "D": "Joint error D  (lower is better)",
+        "cl_net_utility": "Net utility  (higher is better)",
+    }
+    metrics = {k: label for k, label in metrics.items() if any(r["metric"] == k for r in pairs)}
+    for ax, (key, title) in zip(
+        fig.subplots(1, len(metrics), squeeze=False)[0], metrics.items(), strict=True
+    ):
+        group = [r for r in pairs if r["metric"] == key]
+        y = range(len(group))
+        ax.axvline(0, color="#8796a7", lw=0.9, ls="--")
+        ax.hlines(
+            y,
+            [r["ci95_low"] for r in group],
+            [r["ci95_high"] for r in group],
+            color="#1554a6",
+            lw=1.6,
+        )
+        ax.scatter([r["diff_left_minus_right"] for r in group], y, s=16, color="#123454", zorder=3)
+        ax.set_yticks(y, [r["comparison"] for r in group])
+        ax.invert_yaxis()
+        ax.set_title(title, loc="left")
+        ax.locator_params(axis="x", nbins=4)
+        ax.grid(axis="y", color="#e4e9ef", lw=0.6)
+        ax.set_axisbelow(True)
+
+
+def _belief_plot(fig: Any, state_rows: Sequence[Row]) -> None:
+    """Compare early and late preference beliefs with the exact reference in each state."""
+    states = list(dict.fromkeys(r["true_state"] for r in state_rows))
+    policies = list(dict.fromkeys(r["policy"] for r in state_rows))
+    y = range(len(policies) + 1)
+    axes = fig.subplots(1, len(states), squeeze=False, sharey=True)[0]
+    for ax, state in zip(axes, states, strict=True):
+        group = [r for r in state_rows if r["true_state"] == state]
+        before = [group[0]["q2_pref_A"], *(r["p2_pref_A"] for r in group)]
+        after = [group[0]["q3_pref_A"], *(r["p3_pref_A"] for r in group)]
+        ax.hlines(y, before, after, color="#94a4b4", lw=1)
+        ax.scatter(
+            before, y, s=26, facecolors="white", edgecolors="#1554a6", label="Step 2", zorder=3
+        )
+        ax.scatter(after, y, s=13, color="#ad441d", marker="D", label="Step 3", zorder=4)
+        ax.set_title(state)
+        ax.set_xticks([0, 0.5, 1], ["0", "0.5", "1"])
+        ax.set_xlim(-0.07, 1.07)
+        ax.grid(axis="x", color="#e4e9ef", lw=0.6)
+        ax.axhline(0.5, color="#c4ceda", lw=0.6)
+    axes[0].set_yticks(y, ["Reference", *policies])
+    axes[0].invert_yaxis()
+    fig.legend(
+        *axes[0].get_legend_handles_labels(), loc="outside lower center", ncols=2, frameon=False
+    )
+
+
+def export_paper(
+    folder: Path, summary: Sequence[Row], paired: Sequence[Row], states: Sequence[Row], record: Row
+) -> None:
+    """Write portable TeX and vector PDFs, with no TeX dependency on the scoring host."""
+    try:
+        from matplotlib import rc_context
+        from matplotlib.figure import Figure
+    except ImportError as exc:
+        raise RuntimeError("Install matplotlib (the project's cpu extra) for --paper.") from exc
+
+    folder.mkdir(parents=True, exist_ok=True)
+    info = record["extra"]
+    backend = (info.get("backend") or "unverified backend").upper()
+    split = info["split"].replace("_", " ").upper()
+    families = int(summary[0]["n_families"])
+    count = "1 family" if families == 1 else f"{families} families"
+    context = f"{split} / {backend} / {count}"
+    commit, version = record["git_commit"], record["data_version"]
+    if backend != "HF" or not commit or not version or "unknown" in (commit, version):
+        context = "PREVIEW / " + context
+    (folder / "tables.tex").write_text(_latex_tables(summary, paired, context), encoding="utf-8")
+
+    charts = []
+    if states:
+        charts.append(
+            (
+                "beliefs",
+                states,
+                _belief_plot,
+                2.65,
+                (
+                    "Mean probability of preferring A before and after cart delivery. "
+                    "A and B denote the preferred box. L and H denote low and high strength."
+                ),
+            )
+        )
+    if paired:
+        charts.append(
+            (
+                "effects",
+                paired,
+                _effect_plot,
+                3.3,
+                (
+                    "Left minus right, paired by family. Points show mean differences. "
+                    f"Lines show 95\\% percentile intervals from {info['resamples']:,} "
+                    f"bootstrap draws (seed {record['seed']})."
+                ),
+            )
+        )
+
+    source = [
+        r"\documentclass[10pt]{article}",
+        r"\usepackage[margin=1in]{geometry}",
+        r"\usepackage{graphicx,booktabs}",
+        r"\setlength{\floatsep}{10pt}",
+        r"\begin{document}",
+        r"\noindent{\LARGE\bfseries Won't or Can't?}\par\medskip",
+        r"\noindent " + _tex(context) + r"\par",
+        r"\noindent{\small Data version "
+        + _tex(version)
+        + r"\quad Scoring revision \texttt{"
+        + _tex(commit)
+        + "}}",
+        r"\input{tables.tex}",
+    ]
+    style = {
+        "font.size": 8.5,
+        "axes.titlesize": 9,
+        "pdf.fonttype": 42,
+        "axes.spines.top": False,
+        "axes.spines.left": False,
+        "axes.spines.right": False,
+        "axes.unicode_minus": True,
+        "axes.edgecolor": "#94a4b4",
+        "ytick.major.size": 0,
+        "text.usetex": False,
+    }
+    with rc_context(style):
+        for name, data, draw, height, caption in charts:
+            fig = Figure(figsize=(6.5, height), layout="constrained")
+            heading = (
+                "P(prefer A) by state" if name == "beliefs" else "Paired differences and 95% CI"
+            )
+            fig.suptitle(
+                f"{heading}    /    {context}", x=0.01, ha="left", fontsize=8, color="#455867"
+            )
+            draw(fig, data)
+            fig.savefig(folder / f"{name}.pdf", metadata={"CreationDate": None})
+            source += [
+                r"\begin{figure}[!htbp]\centering",
+                r"\includegraphics[width=\linewidth]{" + name + ".pdf}",
+                r"\caption{" + caption + "}",
+                r"\end{figure}",
+            ]
+    source.append(r"\end{document}")
+    (folder / "paper.tex").write_text("\n".join(source) + "\n", encoding="utf-8")

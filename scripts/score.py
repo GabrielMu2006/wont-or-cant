@@ -13,7 +13,7 @@ from typing import Any
 
 from woc.eval.bootstrap import paired_family_bootstrap
 from woc.eval.metrics import compute_family_inference_metrics, failure_reason, summarize_updates
-from woc.eval.report import build_offline_html_report
+from woc.eval.report import build_offline_html_report, export_paper
 from woc.modeling.infer import load_jsonl
 from woc.schema import (
     CANONICAL_STATES,
@@ -22,7 +22,9 @@ from woc.schema import (
     validate_prediction_record,
     validate_prefix_sample,
 )
+from woc.tracking import save_run_record
 
+OOD_SPLITS = ("ood_terrain", "ood_rewrite")
 MODELS = ("direct", "multi", "IS", "RS", "IH", "RH", "MS")
 REFERENCES = ("oracle_ref", "always_offer", "ask_first", "goal_only")
 DEFAULT_PAIRS = (
@@ -55,7 +57,7 @@ def _write_csv(path: Path, rows: list[Row], fields: tuple[str, ...] = ()) -> Non
             writer.writerows(rows)
 
 
-def _evaluation_samples(data_dir: Path, split: str) -> dict[str, Row]:
+def _evaluation_samples(data_dir: Path, split: str, manifest: Row) -> dict[str, Row]:
     samples: dict[str, Row] = {}
     keys = set()
     for row in load_jsonl(data_dir / f"{split}_eval.jsonl"):
@@ -74,11 +76,15 @@ def _evaluation_samples(data_dir: Path, split: str) -> dict[str, Row]:
         raise ValueError(
             f"Incomplete {split} evaluation data. Missing {sorted(expected - keys)[:3]}"
         )
-    manifest_path = data_dir / "manifest.json"
-    if manifest_path.exists():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if len(families) != manifest["families"][split]:
+    if manifest:
+        # Rewrites use the same layouts as test. The generator only lists their row count.
+        counts = manifest["families"]
+        layout_split = "test" if split == "ood_rewrite" and split not in counts else split
+        if len(families) != counts[layout_split]:
             raise ValueError(f"{split} family count does not match manifest.json")
+        expected_rows = manifest.get("counts", {}).get(f"{split}_eval")
+        if expected_rows is not None and len(samples) != expected_rows:
+            raise ValueError(f"{split} sample count does not match manifest.json")
     return samples
 
 
@@ -94,8 +100,8 @@ def _predictions(path: Path, samples: dict[str, Row]) -> dict[str, list[float]]:
             raise ValueError(f"{path.name}: duplicate prediction {sid}")
         if sid not in samples:
             raise ValueError(f"{path.name}: unknown sample {sid}")
-        for key in ("family_id", "cart_timing", "step"):
-            if row[key] != samples[sid][key]:
+        for key in ("family_id", "cart_timing", "step", "split"):
+            if key in row and row[key] != samples[sid][key]:
                 raise ValueError(f"{path.name}: {sid} has mismatched {key}")
         by_id[sid] = row["probs"]  # Already canonical in the stored predictions.
     missing = samples.keys() - by_id.keys()
@@ -187,10 +193,20 @@ def _paired_rows(scores: dict[str, dict[int, Row]], resamples: int, seed: int) -
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="For OOD use run_infer.py to write preds_<policy>_<split>.jsonl in --run-dir. "
+        "OOD scoring uses only these predictions and writes to --out-dir/<split>/.",
+    )
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--run-dir", type=Path, required=True)
-    parser.add_argument("--split", default="test", choices=["val", "test"])
+    parser.add_argument("--split", default="test", choices=["val", "test", *OOD_SPLITS])
+    parser.add_argument("--backend", choices=["mock", "hf"], help="Label standalone predictions.")
+    parser.add_argument(
+        "--paper",
+        action="store_true",
+        help="Export LaTeX tables and vector PDFs in paper/ (requires matplotlib).",
+    )
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--resamples", type=int, default=5000)
     parser.add_argument("--seed", type=int, default=17)
@@ -199,11 +215,25 @@ def main() -> int:
         parser.error("--resamples must be positive")
 
     run, out, split = args.run_dir, args.out_dir, args.split
+    ood = split in OOD_SPLITS
+    if ood:
+        out = out / split
+    # run_night writes unqualified plan and episodes files for val/test only. In particular,
+    # test and ood_rewrite share IDs, so a key check alone would admit the wrong episodes.
     plan_path = run / "plan.json"
-    plan = json.loads(plan_path.read_text(encoding="utf-8")) if plan_path.exists() else None
-    samples = _evaluation_samples(args.data_dir, split)
+    plan = None
+    if not ood and plan_path.exists():
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        if args.backend and plan.get("backend", args.backend) != args.backend:
+            parser.error("--backend conflicts with plan.json")
+    backend = (plan or {}).get("backend", args.backend)
+    manifest_path = args.data_dir / "manifest.json"
+    manifest = (
+        json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
+    )
+    samples = _evaluation_samples(args.data_dir, split, manifest)
     keys = {(s["family_id"], s["true_state"]) for s in samples.values()}
-    episodes = _load_episodes_csv(run / "episodes.csv", keys)
+    episodes = [] if ood else _load_episodes_csv(run / "episodes.csv", keys)
     closed = _closed_loop(episodes)
     files = {p: run / f"preds_{p}_{split}.jsonl" for p in MODELS}
     models = [p for p in MODELS if files[p].exists()]
@@ -272,11 +302,33 @@ def main() -> int:
         state_rows=state_rows,
         focus_policy=focus,
         split=split,
-        backend=(plan or {}).get("backend"),
+        backend=backend,
         resamples=args.resamples,
         seed=args.seed,
         out_html=out / "report.html",
     )
+    if args.paper or ood:
+        # Keep evaluation provenance separate from the training records of individual groups.
+        record_path = save_run_record(
+            out / "evaluation",
+            exp_id=f"{run.name}_{split}",
+            group="eval",
+            seed=args.seed,
+            data_version=manifest.get("data_version", "unknown"),
+            config_path="manifest.json",
+            metrics={"policies": len(summary), "prefixes": len(samples), "episodes": len(episodes)},
+            extra={
+                "split": split,
+                "backend": backend,
+                "resamples": args.resamples,
+                "models": models,
+                "run_seed": (plan or {}).get("seed"),
+            },
+            repo_dir=Path(__file__).resolve().parents[1],
+        )
+        if args.paper:
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            export_paper(out / "paper", summary, paired, state_rows, record)
     print(
         json.dumps(
             {

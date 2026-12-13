@@ -84,7 +84,7 @@ def write_jsonl(path, rows):
     path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
 
 
-def run_score(tmp_path):
+def run_score(tmp_path, split="val", *options):
     root = Path(__file__).resolve().parents[1]
     return subprocess.run(
         [
@@ -95,11 +95,12 @@ def run_score(tmp_path):
             "--run-dir",
             str(tmp_path),
             "--split",
-            "val",
+            split,
             "--out-dir",
             str(tmp_path / "out"),
             "--resamples",
             "37",
+            *options,
         ],
         cwd=root,
         check=False,
@@ -239,3 +240,84 @@ def test_manifest_detects_an_entire_missing_family(tmp_path, inputs):
     write_jsonl(tmp_path / "preds_IS_val.jsonl", inputs)
     result = run_score(tmp_path)
     assert result.returncode and "family count" in result.stderr
+
+
+def write_ood_fixture(tmp_path, split):
+    # Reuse a synthetic family with identical IDs, as in the rewrite split.
+    rows = [json.loads(line) for line in (tmp_path / "val_eval.jsonl").read_text().splitlines()]
+    write_jsonl(tmp_path / f"{split}_eval.jsonl", [dict(s, split=split) for s in rows])
+
+
+def test_ood_isolates_predictions_and_outputs(tmp_path, inputs):
+    manifest = {"data_version": "toy", "families": {"test": 1, "ood_terrain": 1}}
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    (tmp_path / "plan.json").write_text(json.dumps({"split": "val", "backend": "hf"}))
+    write_episodes(tmp_path)
+    output = tmp_path / "out"
+    output.mkdir()
+    (output / "summary.csv").write_text("primary")
+    for split in ("ood_terrain", "ood_rewrite"):
+        write_ood_fixture(tmp_path, split)
+        write_jsonl(tmp_path / f"preds_IS_{split}.jsonl", inputs)
+        write_jsonl(tmp_path / f"preds_RS_{split}.jsonl", reversed(inputs))
+        result = run_score(tmp_path, split, "--backend", "mock")
+        assert result.returncode == 0, result.stderr
+        folder = output / split
+        with (folder / "summary.csv").open() as f:
+            rows = list(csv.DictReader(f))
+        assert [r["policy"] for r in rows] == ["IS", "RS"]
+        assert all("cl_success" not in r and float(r["D"]) == 0 for r in rows)
+        with (folder / "paired.csv").open() as f:
+            assert {r["metric"] for r in csv.DictReader(f)} == {"D", "kl", "brier", "update_err"}
+        page = (folder / "report.html").read_text(encoding="utf-8")
+        assert split.upper() in page and "Simulated predictions" in page
+        assert "Closed-loop assistance" not in page
+        meta = json.loads((folder / "evaluation/record.json").read_text())
+        assert meta["data_version"] == "toy" and meta["extra"]["split"] == split
+        assert meta["metrics"]["episodes"] == 0
+    assert (output / "summary.csv").read_text() == "primary"
+    assert (output / "ood_terrain/summary.csv").is_file()
+
+
+def test_rewrite_rejects_same_ids_with_explicit_wrong_split(tmp_path, inputs):
+    write_ood_fixture(tmp_path, "ood_rewrite")
+    write_jsonl(tmp_path / "preds_IS_ood_rewrite.jsonl", [dict(r, split="test") for r in inputs])
+    result = run_score(tmp_path, "ood_rewrite")
+    assert result.returncode and "mismatched split" in result.stderr
+
+
+def test_latex_table_escapes_names_and_omits_missing_metrics():
+    from woc.eval.report import _latex_tables
+
+    row = {
+        "policy": "ask_first#1&2%",
+        "cl_success": 0.75,
+        "cl_wrong_help": 0,
+        "cl_ask": 1,
+        "cl_cart": 0.25,
+        "cl_cost": 0.1,
+        "cl_net_utility": 0.65,
+    }
+    tables = _latex_tables([row], [], "preview")
+    assert r"ask\_first\#1\&2\%" in tables and "0.6500" in tables
+    assert "Joint inference" not in tables
+
+
+def test_paper_preview_does_not_change_scores(tmp_path, inputs):
+    pytest.importorskip("matplotlib")
+    for policy in ("direct", "multi"):
+        write_jsonl(tmp_path / f"preds_{policy}_val.jsonl", inputs)
+    output = tmp_path / "out"
+    assert run_score(tmp_path).returncode == 0
+    baseline = {p: p.read_bytes() for p in output.glob("*.csv")}
+    assert not (output / "paper").exists()
+    result = run_score(tmp_path, "val", "--backend", "mock", "--paper")
+    assert result.returncode == 0, result.stderr
+    assert all(p.read_bytes() == data for p, data in baseline.items())
+    folder = output / "paper"
+    assert "37 bootstrap draws" in (folder / "paper.tex").read_text()
+    tables = (folder / "tables.tex").read_text()
+    assert "PREVIEW / VAL / MOCK" in tables and "Closed-loop assistance" not in tables
+    assert "multi - direct" in tables and "0.7500" in tables
+    for name in ("effects", "beliefs"):
+        assert (folder / f"{name}.pdf").read_bytes().startswith(b"%PDF-")
