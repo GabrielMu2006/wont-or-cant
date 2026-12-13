@@ -90,7 +90,34 @@ git push
 
 ---
 
-## 4. GitHub 协作规范
+## 4. 多智能体协作平台（Worker + Integrator）
+
+本仓库内置了基于 GitHub 的多智能体协作机制（4 个并行 Worker 智能体 + 1 个专职合并管理的 Integrator 智能体）：
+
+- **总协议与一键启动提示词**：[`AGENTS.md`](./AGENTS.md)
+- **合并管理员（Merge Manager）手册**：[`INTEGRATOR.md`](./INTEGRATOR.md)
+- **实时任务依赖板（`T01`–`T08`）**：[`tasks/BOARD.md`](./tasks/BOARD.md)（数据源为 [`tasks/tasks.json`](./tasks/tasks.json)）
+- **交接文件模板**：[`handoffs/TEMPLATE.md`](./handoffs/TEMPLATE.md)
+
+常用命令：
+```bash
+# 查看全盘任务状态与当前可直接认领的 READY 任务（T01/T03/T04/T06 可第一时间并行）
+python scripts/agent_ops.py status
+python scripts/agent_ops.py next
+
+# 推上 GitHub 后，一键创建全部任务 Issues 和状态标签（需安装 gh CLI）
+python scripts/agent_ops.py bootstrap-issues
+
+# Worker 提 PR 前自检（自动校验交接文件、文件权限边界、违禁文件与全部单测）
+python scripts/agent_ops.py verify-pr --task T01
+
+# Integrator 合并 PR 后一键更新任务板并解锁下游任务
+python scripts/agent_ops.py complete T01 --pr 1
+```
+
+---
+
+## 5. GitHub 协作规范
 
 1. **分支流**：`main` 开启保护，禁止直接 push。每人开短分支（如 `feat/sim-calib`、`exp/lora-is`），跑过 `pytest` 后提 PR 合并。
 2. **数据版本锁定**：每次正式数据定版打 Git Tag（如 `data-v1-prelim`），同时通过 `sync_artifacts.py` 上传对应版本。
