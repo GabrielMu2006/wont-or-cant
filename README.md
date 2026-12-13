@@ -40,7 +40,7 @@ wont-or-cant/
 ### 本地开发机（纯 CPU / 4060 笔记本，0 租卡成本）
 
 ```bash
-git clone <your-github-repo-url>
+git clone https://github.com/tansir2024-coder/wont-or-cant.git
 cd wont-or-cant
 
 python -m venv .venv
@@ -51,24 +51,37 @@ python -m venv .venv
 
 pip install -e ".[cpu,dev]"
 pytest -v
+
+# 一键跑通完整基线流程（生成 400 族数据 -> Mock 推理与闭环 -> 出 summary.csv / paired.csv / report.html）
+python scripts/build_data.py --config configs/sim_v1.yaml --out data
+python scripts/run_night.py --plan five --backend mock --data-dir data/data-v1-prelim --split val --out runs/val_mock --results-dir results/val_mock
+python scripts/score.py --data-dir data/data-v1-prelim --run-dir runs/val_mock --split val --out-dir results/val_mock
 ```
 
 ### 云端 GPU 租卡（推荐单张 RTX 4090 24GB，用完即关机）
 
 ```bash
-git clone <your-github-repo-url>
+git clone https://github.com/tansir2024-coder/wont-or-cant.git
 cd wont-or-cant
 
-# 1. 一键安装 GPU 环境并（可选）拉取 Qwen3-4B-Instruct-2507
+# 1. 一键安装 GPU 环境并拉取 Qwen3-4B-Instruct-2507
 bash scripts/cloud_setup.sh --download-model
 
-# 2. 拉取定版数据集（需先在环境变量或命令行指定私有同步库）
-python scripts/sync_artifacts.py pull-data --version data-v1 --repo <org/wont-or-cant-artifacts>
+# 2. 生成或拉取定版数据（400 正式族，含 OOD 变体）
+python scripts/build_data.py --config configs/sim_v1.yaml --out data
 
-# 3. 跑完实验后：推送 LoRA adapter（供队友跑 OOD/闭环），并提交轻量 results/ 回 GitHub
-python scripts/sync_artifacts.py push-adapter --name is_s17 --repo <org/wont-or-cant-artifacts>
-git add results/ configs/
-git commit -m "exp: add is_s17 results"
+# 3. 跑完五组等预算 BF16 LoRA + 零样本 + 480 局闭环评测（支持断电续跑）
+python scripts/run_night.py --plan five --backend hf --tokens 800000 --seed 17 \
+  --local /root/autodl-tmp/models/Qwen3-4B-Instruct-2507 \
+  --data-dir data/data-v1-prelim --split test \
+  --out runs/prelim_s17 --results-dir results/prelim_s17
+
+# 4. 生成论文表（summary.csv / paired.csv）与离线交互演示 report.html
+python scripts/score.py --data-dir data/data-v1-prelim --run-dir runs/prelim_s17 --split test --out-dir results/prelim_s17
+
+# 5. 提交轻量 results/ 回 GitHub 并立即关机停费！
+git add results/prelim_s17 configs/
+git commit -m "exp: add prelim_s17 4090 results"
 git push
 ```
 

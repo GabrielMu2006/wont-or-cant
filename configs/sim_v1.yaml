@@ -1,4 +1,4 @@
-# 模拟器与数据生成初始配置（同学 1 校准用）
+# 模拟器与数据生成初始配置（同学 1 可在此基础上进一步校准）
 data_version: "data-v1-prelim"
 seed: 17
 
@@ -20,13 +20,15 @@ objects:
   weight_b: 1.0
 
 planner:
-  beta: 2.5                 # Softmax 逆温度（校准重点）
-  move_cost: 0.25
-  bare_lift_cost_low: 4.0   # 低能力徒手搬重箱代价
-  bare_lift_cost_high: 0.6  # 高能力徒手搬重箱代价
-  cart_lift_cost: 0.4       # 使用推车搬重箱代价
-  preferred_reward: 3.0
-  other_reward: 1.5
+  beta: 4.0                 # Softmax 逆温度（beta * move_cost = 1.8，有目的性且保留合理不确定性）
+  move_cost: 0.45
+  bare_lift_cost_low: 9.0   # 低能力徒手搬重箱代价（迫使无车 AL 转向轻箱 B）
+  bare_lift_cost_high: 1.0  # 高能力徒手搬重箱代价（AH 可徒手搬 A）
+  cart_lift_cost: 0.8       # 有推车后搬重箱代价（使 AL 见到递车后明确转向推车与 A）
+  light_lift_cost: 0.4
+  pick_cart_cost: 0.2
+  preferred_reward: 8.0
+  other_reward: 3.0
 
 random_condition_probs:
   none: 0.75
