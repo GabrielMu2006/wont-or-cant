@@ -1,0 +1,195 @@
+\documentclass{article}
+\PassOptionsToPackage{numbers,sort&compress}{natbib}
+\usepackage[preprint]{neurips_2026}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,booktabs,graphicx,microtype,xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta}
+\usepackage{hyperref}
+\definecolor{ink}{HTML}{1D344C}
+\definecolor{teal}{HTML}{00756F}
+\definecolor{rust}{HTML}{B14B22}
+\definecolor{ice}{HTML}{EFF4F7}
+\definecolor{gridline}{HTML}{CBD7DD}
+\hypersetup{colorlinks=true,linkcolor=teal,citecolor=teal,urlcolor=teal,
+  pdftitle={Won't or Can't? Learning to Separate Goals from Capabilities with Executable Interventions},
+  pdfauthor={Dahan Li, Muzhi Li, Yuchen Zhang, Haowen Tan, Kaitian Chi},
+  pdfsubject={Cognition and Inference -- Preliminary Results Report}}
+\title{Won't or Can't? Learning to Separate Goals\\
+from Capabilities with Executable Interventions}
+\author{Dahan Li\quad Muzhi Li\quad Yuchen Zhang\quad Haowen Tan\quad Kaitian Chi\\
+  \normalfont Cognition and Inference \quad / \quad Preliminary Results Report\\
+  \normalfont\small\url{https://github.com/tansir2024-coder/wont-or-cant}}
+\begin{document}
+\maketitle
+
+\begin{abstract}
+An agent walking toward a light box may prefer it or may find a heavier box too costly to lift. We ask whether a language model can revise its judgment when a cart becomes available. We train observers on simulated actions and compare their beliefs with a Bayesian reference under a known planner. On 120 held-out scenes, replacing one-hot labels with posterior targets reduced mean joint squared error from 0.0440 to 0.0198 on Qwen3-4B. On unfamiliar obstacle layouts, all five trained observers made larger errors than a uniform predictor. With a cheap cart available, several observers achieved perfect task success. These results motivate tests that vary how much an action reveals and how costly a mistaken intervention would be.
+\end{abstract}
+
+\section{Introduction}
+A helper sees someone take two steps toward a light box, B, and away from a heavy box, A. Should the helper bring B or offer a cart? The person might want B. They might also want A but find it too heavy to lift. Either motive can produce the same two steps, yet each calls for a different kind of help.
+
+\begin{figure}[ht]
+  \centering
+  \input{figures/scene}
+  \caption{Two possible responses to the same cart delivery in test scene 386. Both agents first move down twice. A cart appears one cell to their left. The bars give the planner-based reference probability of preferring A after the shared history and after each alternative third move.}
+  \label{fig:scene}
+\end{figure}
+
+The cart lowers the effort of lifting A while leaving the agent's preference and strength fixed. In Figure~\ref{fig:scene}, a single subsequent move changes the odds sharply. A model that only predicts the next move toward B could miss the possibility that the agent wanted A all along.
+
+We ask three questions. Does prompting lead observers to mistake physical constraints for preferences? Which training examples and targets help them revise their beliefs? When do more accurate beliefs lead to better assistance? We score both the beliefs and the decisions they support.
+\section{Related Work}
+
+\paragraph{Goals, costs and interventions.}
+Bayesian inverse planning explains actions by comparing their likelihood under candidate goals \citep{wocBaker2009}. The cost of acting can also be hidden. Children use information about an agent's preferences to infer competence and vice versa \citep{wocJara2015}. The naive utility calculus formalizes how costs and rewards jointly shape such inferences \citep{wocJara2020}. In inverse reinforcement learning, a learner can select environments that make demonstrations more informative \citep{wocKleine2024}. We make one change within an episode. Delivering a cart lowers a particular cost, so we can study the response to that change after a common history.
+
+\paragraph{Learning to infer a distribution.}
+ToMnet learns about agents from their behavior \citep{wocRabinowitz2018}. AGENT tests how observers reason about goals, constraints and effort in animated scenes \citep{wocShu2021}. MindZero uses a planner to score candidate mental states by how well they explain observed actions \citep{wocZhang2026}. We can enumerate all four states in our simulator. This lets us train an amortized inference model \citep{wocLe2017} and compare two kinds of supervision on identical observations. One supplies the state sampled for that episode. The other describes the probability of every state given the evidence so far.
+
+\paragraph{Assistance under uncertainty.}
+Shared autonomy can use a distribution over goals to assist before the user's intent is certain \citep{wocJavdani2015}. Smart Help models both goals and physical capabilities in household assistance \citep{wocCao2024}. In our task, two observers may disagree about the agent's strength yet both recommend a cart. We score beliefs and assistance separately to measure how much this matters.
+
+\section{Preliminary Experimental Setup}
+\subsection{A controlled source of ambiguity}
+On a $7\times7$ grid, the agent prefers box $G\in\{A,B\}$ and has low or high unaided lifting strength $C\in\{L,H\}$. We write $AL$ for an agent who prefers A and has low strength. The four states $h=(G,C)$ have equal prior probability. Reaching and lifting the preferred box earns 9.5, compared with 3.0 for the other box. Each grid move costs 0.5. Lifting B costs 0.4. Lifting A costs 9.0 for a low-strength agent and 0.8 for a high-strength agent. Picking up a cart costs 0.5 and brings the lifting cost of A down to 0.8 for either agent.
+
+For an $AL$ agent without a cart, the extra lifting cost of A is 8.6, greater than the 6.5 reward advantage. Even when the boxes are equally far away, walking toward B can therefore be rational. A cart can reverse that comparison. For agents who prefer B, either strength suffices to lift it. In fact, the reference probabilities of $BL$ and $BH$ coincide throughout the standard test set. Retaining uncertainty in this case is a desirable prediction.
+
+Let $s_t^-$ be the visible state just before action $a_t$, including any cart delivery. The planner computes $Q_h(s,a)$ from the immediate payoff and best remaining utility along feasible shortest routes, including routes via the cart. The observer updates after each action using
+\begin{equation}
+ \pi_h(a\mid s)=\frac{\exp(5.5\,Q_h(s,a))}{\sum_{a'}\exp(5.5\,Q_h(s,a'))},
+ \qquad
+ q_t(h)=\frac{q_{t-1}(h)\pi_h(a_t\mid s_t^-)}
+ {\sum_{h'}q_{t-1}(h')\pi_{h'}(a_t\mid s_t^-)} .
+ \label{eq:ref}
+\end{equation}
+The action sum covers legal moves, waiting and available pickups. Equation~\ref{eq:ref} is exact under this planner and prior. Its probabilities describe the simulator, and we have yet to compare them with human judgments.
+
+\subsection{Matched scenes}
+Each scene family fixes a layout. We simulate each of the four states with a cart present from the start, absent throughout, or delivered just before action three. The absent and delayed branches share the first two actions and their displayed options. Each of the three actions yields one text prefix, giving $4\times3\times3=36$ prefixes per family. After reserving 100 pilot families, we use 240 for training, 40 for validation and 120 for testing (4,320 prefixes). We use validation families to select prompts, training settings and controller parameters.
+
+\subsection{Observers and training conditions}
+The observer reads the room description and actions so far. We randomly permute the four explanations, score their option digits at the final prompt position and map the four-way softmax back to $(AL,AH,BL,BH)$. The \emph{direct} prompt asks for the most likely explanation. The \emph{multi} prompt asks the model to weigh both distance and lifting effort. A four-shot prompt includes four fixed training examples ($AL,AL,AH,BL$), two with delayed delivery.
+
+Our primary observer is Qwen3-4B-Instruct-2507 \citep{wocQwen2025}. We vary the training data and supervision independently in a two-by-two comparison.
+\textbf{I} draws from a pool balanced over cart schedules. \textbf{R} samples no cart, initial cart and delayed cart with probabilities $0.75$, $0.125$ and $0.125$. On the same ordered inputs, \textbf{S} minimizes cross-entropy against $q_t$ and \textbf{H} uses a one-hot target for the sampled state. A fifth condition, \textbf{MS}, matches the balanced pool by state, step and nearest available posterior entropy bin using a larger random pool.
+
+We train rank-32 LoRA adapters on the attention projections \citep{wocHu2022} with an effective batch of eight, LoRA+ peak learning rates of $4\times10^{-5}$ and $1.6\times10^{-4}$ \citep{wocHayou2024}, and weight averaging over the last 30\% of updates \citep{wocIzmailov2018}. Our main comparison uses the first complete examples that fit an 800k input-token budget. IS and IH each use 3,907 examples, RS and RH each use 3,988, and MS uses 3,938. These include 442 responses to delayed delivery in IS and 159 in RS.
+
+\subsection{Evaluation}
+For model probabilities $p_t$ we measure joint squared error $D=\lVert p_t-q_t\rVert_2^2$, forward divergence $\mathrm{KL}(q_t\Vert p_t)$ and, on delayed trials, update error $E_{\Delta}=\lVert(p_3-p_2)-(q_3-q_2)\rVert_2^2$. To see the direction of a change, we also report $\Delta P(A)=p_3(A)-p_2(A)$, summing over strength. A shared controller uses the beliefs to assist the agent in four episodes per family (Section~\ref{sec:help}).
+
+We average within each family, then weight families equally. For a pair of observers, we resample matched families 5,000 times with replacement to form a pointwise 95\% percentile interval for their mean difference. For Qwen3-4B, we repeat this for each training seed (17, 23, 42) on the same test families. Counts of intervals excluding zero describe consistency across runs. We apply no multiple-comparison correction.
+
+\section{Preliminary Results}
+\begin{table}[ht]
+\caption{Standard test results on Qwen3-4B. For trained observers, $D$ shows the mean and sample standard deviation across three seeds. The remaining columns report means. Success and utility $U$ use default costs. Uniform assigns each state probability $1/4$.}
+\label{tab:main}
+\centering\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+Observer & $D$ $\downarrow$ & KL $\downarrow$ & $E_{\Delta}$ $\downarrow$ & Success $\uparrow$ & $U$ $\uparrow$ \\
+\midrule
+Uniform & 0.3015 & 0.6618 & 0.2313 & --- & --- \\
+Direct & 0.5735 & 1.5046 & 0.6858 & 99.38\% & 0.9163 \\
+Multi & 0.3762 & 0.8168 & 0.3532 & 99.17\% & 0.9162 \\
+Four-shot & 0.7903 & 1.8216 & 1.0474 & 99.38\% & 0.9208 \\
+\midrule
+IH (balanced, hard) & $0.0440\pm0.0046$ & 0.1377 & 0.0483 & 98.40\% & 0.9176 \\
+IS (balanced, soft) & $\mathbf{0.0198}\pm0.0008$ & \textbf{0.0556} & 0.0311 & 100\% & 0.9269 \\
+RH (random, hard) & $0.0699\pm0.0058$ & 0.1906 & 0.1167 & 100\% & 0.9270 \\
+RS (random, soft) & $0.0222\pm0.0008$ & 0.0600 & \textbf{0.0229} & 100\% & 0.9269 \\
+MS (matched, soft) & $0.0201\pm0.0014$ & 0.0572 & 0.0418 & 100\% & \textbf{0.9274} \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\subsection{Does prompting confuse ability with preference?}
+All three prompts had larger $D$ than uniform prediction (Table~\ref{tab:main}). We expected an excess preference for B. In 44 scenes an $AL$ agent started closer to B. After two actions without a cart, direct \emph{underestimated} preference for B by 0.416 on average (model minus reference, 95\% interval $[-0.486,-0.337]$). Its mean shortfall for low strength was 0.070, with an interval spanning zero. Across the full test set, multi gave the first slot 76.1\% of top votes despite randomized positions. Position sensitivity \citep{wocZheng2024} complicates interpretation of these prompts.
+
+\subsection{What helps an observer revise its beliefs?}
+\paragraph{Supervision.}
+Replacing the sampled state with its posterior target on the same balanced inputs reduced $D$ by 54.9\% (IH to IS). The mean difference was $-0.0242$, and all three seed-specific intervals lay below zero (Figure~\ref{fig:contrasts}b). Under random sampling the corresponding difference was $-0.0477$ (RS minus RH). A soft target assigns probability to other plausible states even when the sampled state is known to the simulator.
+
+\begin{figure}[ht]
+\centering
+\input{figures/comparisons}
+\caption{Qwen3-4B on 120 test families. (a) Each point averages three runs. Both axes use logarithmic spacing. (b) Dots mark differences in $D$ for matched families. Whiskers show 95\% bootstrap intervals. Negative differences favor IS. Changing the targets (top) gives a clearer gain at 800k tokens than changing the sampling scheme (bottom).}
+\label{fig:contrasts}
+\end{figure}
+
+\paragraph{Intervention coverage.}
+At 800k, mean $D$ was 0.00236 lower for IS than RS, but each interval included zero. RS had lower update error in all three runs. Across the four budgets, IS had lower $D$ in all 12 pairs of runs. Nine paired intervals lay below zero. At 1.6M tokens the mean fell from 0.01673 to 0.01155, a 31.0\% reduction. Two low-budget RS runs produced nearly uniform predictions, with mean maximum probabilities of 0.260 and 0.256. We retain both runs. Sampling changes the frequency of interventions, the number of distinct inputs and the number of optimizer steps, so this comparison measures their combined effect.
+
+\begin{table}[ht]
+\caption{Mean change in the probability of preferring A after delayed delivery, by true state. Each state contributes 120 trials. Trained rows average the three Qwen3-4B seeds at 800k.}
+\label{tab:shift}
+\centering\small
+\begin{tabular*}{.94\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+Observer & $AL$ & $AH$ & $BL$ & $BH$ \\
+\midrule
+Reference & $+0.565$ & $+0.000$ & $-0.304$ & $-0.292$ \\
+Direct & $+0.010$ & $+0.038$ & $-0.104$ & $-0.075$ \\
+Multi & $+0.063$ & $+0.032$ & $+0.009$ & $+0.005$ \\
+\midrule
+IH & $+0.586$ & $-0.011$ & $-0.237$ & $-0.223$ \\
+IS & $+0.562$ & $-0.005$ & $-0.316$ & $-0.296$ \\
+RH & $+0.470$ & $-0.005$ & $+0.008$ & $+0.009$ \\
+RS & $+0.542$ & $-0.003$ & $-0.282$ & $-0.264$ \\
+MS & $+0.561$ & $-0.007$ & $-0.316$ & $-0.308$ \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\paragraph{Direction of belief revision.}
+RH raised its estimate for A on $AL$ trials, yet barely changed it on $BL$ and $BH$ trials (Table~\ref{tab:shift}). Both IS and MS captured the large shifts in both directions. The table averages a signed marginal change, so errors can cancel. The update error in Table~\ref{tab:main} squares each four-state discrepancy before averaging, which explains why close marginal means need not yield the smallest update error.
+
+\paragraph{Second model.}
+At 800k tokens on Qwen2.5-3B-Instruct \citep{wocQwen2024}, IS had lower test $D$ than RS (0.0278 vs.\ 0.0557, paired difference $-0.0279$, 95\% interval $[-0.0325,-0.0232]$). This run used only seed 17, so the interval captures variation across scenes alone.
+
+\subsection{When do better beliefs improve assistance?}
+\label{sec:help}
+After actions two and three, the controller can wait, ask about the preferred box once per episode (90\% reliable, cost 0.04), offer a cart (0.10), or lift a box (0.18 plus 0.25 for the wrong box). It compares expected success less cost using the known planner. At step three it gives equal weight to the model prediction and a Bayesian update from the previous prediction. Utility $U$ awards one point for obtaining the preferred box and subtracts all assistance costs. Each policy faces the same 480 episodes per seed.
+
+IS succeeded in all 480 episodes in each run. Across runs, IH failed in 23 of 1,440 trials. In every failure the controller asked the agent a question but offered no cart, and the $AL$ agent picked B. IS gained 1.60 percentage points in success over IH, with all three paired intervals above zero. The utility gain of 0.0094 had intervals above zero in two runs. The controller using IS asked less often (0.4\% vs.\ 25.2\%) and offered more carts (72.9\% vs.\ 56.4\%).
+
+Always offering a cart also achieved 100\% success, at $U=0.9000$ compared with 0.9269 for IS. RS matched IS on both outcomes despite its higher mean $D$. None of the main policies directly lifted a box under these costs, leaving little opportunity to observe wrong-object assistance. The controller using reference beliefs reached $U=0.9281$.
+
+\subsection{How well do beliefs transfer?}
+We rephrased all 4,320 test prefixes using warehouse vocabulary while preserving trajectories, options and reference beliefs. We also tested 60 new layouts with walls forcing a detour of at least two steps to one or both boxes. Table~\ref{tab:transfer} compares the two changes.
+
+\begin{table}[ht]
+\caption{Mean joint error $D$ for Qwen3-4B. Trained observers use 800k tokens. We recomputed the uniform baseline from the reference posteriors for each split. Lower is better.}
+\label{tab:transfer}
+\centering\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrr@{}}
+\toprule
+Split & Uniform & Multi & IH & IS & RH & RS & MS \\
+\midrule
+Standard & 0.3015 & 0.3762 & 0.0440 & \textbf{0.0198} & 0.0699 & 0.0222 & 0.0201\\
+Rephrased & 0.3015 & 0.4042 & 0.0736 & 0.0483 & 0.0738 & \textbf{0.0398} & 0.0510\\
+Obstacles & \textbf{0.1250} & 0.2245 & 0.2934 & 0.2206 & 0.2961 & 0.2289 & 0.2413\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+On rephrased inputs RS had lower $D$ than IS in all three runs, with all paired intervals excluding zero. On obstacle layouts the uniform predictor outperformed every learned observer in the table. In 52 of 60 obstacle scenes, the same first move lay on shortest paths to both boxes. This never occurred in the 120 standard scenes. Mean reference entropy rose from 0.724 to 1.111 nats. The new layouts therefore change both the routes and how much the first actions reveal. We cannot attribute the drop to path planning alone.
+
+\section{Limitations and Next Steps}
+\paragraph{Separate geometry from ambiguity.}
+Construct four groups by varying whether walls are present and whether the boxes share an optimal first move. Match travel distances across groups and compare each observer with uniform prediction. This would test whether the current failure persists when routes around obstacles remain informative.
+
+\paragraph{Test what drives an update.}
+Compare the third action with and without delivery after the same history. Hold the option order fixed, then rotate it and average predictions. Deduplicate visible prefixes before splitting future data. Although full layouts were distinct, four of 4,320 test prefixes from one family exactly matched IS training texts when the initial cart position was hidden.
+
+\paragraph{Test when better inference changes the action.}
+Vary the costs of carts and questions jointly and include cases where a cart cannot solve the task. Measure errors in direct assistance and utility relative to the reference controller. We predict that improved inference will matter most when offering a cart has a cost comparable to asking or lifting.
+\clearpage
+{\small
+\bibliographystyle{unsrtnat}
+\bibliography{references}
+}
+\end{document}
